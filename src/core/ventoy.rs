@@ -71,6 +71,7 @@ pub struct VentoyUpdateInfo {
 /// Run official embedded/updated `Ventoy2Disk.exe VTOYCLI` and wait for completion.
 pub fn run_ventoy2disk<F, L>(
     opts: &VentoyOptions,
+    cancel: &Arc<AtomicBool>,
     mut on_progress: F,
     mut on_log: L,
 ) -> Result<String, String>
@@ -165,6 +166,11 @@ where
                 ));
             }
             Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Ventoy2Disk cancelled by user.".to_string());
+                }
                 if start.elapsed() > Duration::from_secs(600) {
                     let _ = child.kill();
                     return Err("Ventoy2Disk timed out after 10 minutes.".to_string());

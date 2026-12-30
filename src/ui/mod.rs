@@ -267,10 +267,17 @@ const ID_MARK_EDIT_OUT: isize = 743;
 
 const TIMER_UI_POLL: usize = 1;
 
+enum JobOutcome {
+    Success(String),
+    Cancelled(String),
+    Warning(String),
+    Error(String),
+}
+
 enum WorkerMsg {
     Log(String),
     Progress(FlashProgress),
-    Done(Result<String, String>),
+    Done(JobOutcome),
     HashResult(MultiHashResult),
     SmartReport(DiskSmartReport),
     DiskMarkUpdate(DiskMarkReport),
@@ -746,7 +753,8 @@ fn render_hash_output(state: &AppState) {
         )
     };
     let out = format!(
-        "Rozmiar: {}\r\nMD5:     {}\r\nSHA-1:   {}\r\nSHA-256: {}\r\nSHA-512: {}{}",
+        "{}: {}\r\nMD5:     {}\r\nSHA-1:   {}\r\nSHA-256: {}\r\nSHA-512: {}{}",
+        t(state.lang, "Rozmiar", "Size"),
         format_bytes(res.file_size),
         res.md5,
         res.sha1,
@@ -956,7 +964,7 @@ fn collect_diskmark_config(state: &AppState) -> Result<DiskMarkConfig, String> {
     })
 }
 
-fn confirm_destructive(state: &AppState, disk: &DiskInfo, op_name: &str) -> bool {
+fn confirm_destructive(state: &mut AppState, disk: &DiskInfo, op_name: &str) -> bool {
     let body = if state.lang.is_pl() {
         format!(
             "Operacja „{}” USUNIE WSZYSTKIE DANE na nośniku:\n\n{}\n\nKontynuować?",
@@ -970,17 +978,31 @@ fn confirm_destructive(state: &AppState, disk: &DiskInfo, op_name: &str) -> bool
             disk.display_line(false)
         )
     };
-    msgbox(
+    let ok = msgbox(
         state.hwnd,
         t(state.lang, "Potwierdzenie zapisu", "Confirm Disk Write"),
         &body,
         MB_YESNO | MB_ICONWARNING,
-    ) == IDYES
+    ) == IDYES;
+    if !ok && !state.busy {
+        state.progress_visual = ProgressVisual::Idle;
+        set_text(
+            state.lbl_status,
+            t(
+                state.lang,
+                "Pominięto — anulowano potwierdzenie zapisu.",
+                "Skipped — write confirmation declined.",
+            ),
+        );
+        set_text(state.lbl_metrics, "");
+        invalidate_dock(state);
+    }
+    ok
 }
 
-fn spawn_job<F>(state: &mut AppState, label: &str, indeterminate: bool, f: F)
+fn spawn_outcome_job<F>(state: &mut AppState, label: &str, indeterminate: bool, f: F)
 where
-    F: FnOnce(Sender<WorkerMsg>, Arc<AtomicBool>) -> Result<String, String> + Send + 'static,
+    F: FnOnce(Sender<WorkerMsg>, Arc<AtomicBool>) -> Result<JobOutcome, String> + Send + 'static,
 {
     if state.busy {
         msgbox(
@@ -995,6 +1017,7 @@ where
         );
         return;
     }
+    let lang = state.lang;
     state.busy = true;
     state.cancel_flag.store(false, Ordering::Relaxed);
     state.progress_visual = if indeterminate {
@@ -1010,8 +1033,29 @@ where
     let cancel = Arc::clone(&state.cancel_flag);
     thread::spawn(move || {
         let tx2 = tx.clone();
-        let res = f(tx, cancel);
-        let _ = tx2.send(WorkerMsg::Done(res));
+        let cancel_chk = Arc::clone(&cancel);
+        let outcome = match f(tx, cancel) {
+            _ if cancel_chk.load(Ordering::Relaxed) => JobOutcome::Cancelled(
+                t(
+                    lang,
+                    "Operacja przerwana przez użytkownika.",
+                    "Operation stopped by user.",
+                )
+                .to_string(),
+            ),
+            Ok(o) => o,
+            Err(e) => JobOutcome::Error(e),
+        };
+        let _ = tx2.send(WorkerMsg::Done(outcome));
+    });
+}
+
+fn spawn_job<F>(state: &mut AppState, label: &str, indeterminate: bool, f: F)
+where
+    F: FnOnce(Sender<WorkerMsg>, Arc<AtomicBool>) -> Result<String, String> + Send + 'static,
+{
+    spawn_outcome_job(state, label, indeterminate, move |tx, cancel| {
+        f(tx, cancel).map(JobOutcome::Success)
     });
 }
 
@@ -1795,6 +1839,8 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                             let res = ShellExecuteW(hwnd, w_verb.as_ptr(), w_exe.as_ptr(), null(), null(), SW_SHOW);
                             if res as isize > 32 {
                                 PostQuitMessage(0);
+                            } else {
+                                append_log(state, t(state.lang, "Pozostano w trybie bez UAC.", "Stayed in non-elevated mode."));
                             }
                         }
                     }
@@ -1818,9 +1864,14 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
             ID_BTN_CANCEL => {
                 if state.busy {
                     state.cancel_flag.store(true, Ordering::Relaxed);
-                    append_log(state, t(state.lang, "Anulowanie bieżącej operacji…", "Cancelling current operation…"));
+                    set_text(state.lbl_status, t(state.lang, "Przerywanie bieżącej operacji…", "Stopping current operation…"));
+                    set_text(state.lbl_metrics, "");
+                    append_log(state, t(state.lang, "Przerywanie bieżącej operacji…", "Stopping current operation…"));
                 } else {
-                    set_text(state.lbl_status, t(state.lang, "Brak aktywnej operacji.", "No active operation."));
+                    state.progress_visual = ProgressVisual::Idle;
+                    set_text(state.lbl_status, t(state.lang, "Gotowy", "Ready"));
+                    set_text(state.lbl_metrics, "");
+                    invalidate_dock(state);
                 }
             }
             ID_BTN_CLEAR_LOG => {
@@ -1874,7 +1925,8 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 let verify = is_checked(dlg(hwnd, ID_ETCHER_CHK_VERIFY));
                 let eject = is_checked(dlg(hwnd, ID_ETCHER_CHK_EJECT));
                 let src = ImageSource::LocalFile(PathBuf::from(src_txt));
-                spawn_job(state, t(state.lang, "Zapisywanie obrazu na USB…", "Flashing image to USB…"), false, move |tx, cancel| {
+                let lang = state.lang;
+                spawn_outcome_job(state, t(lang, "Zapisywanie obrazu na USB…", "Flashing image to USB…"), false, move |tx, cancel| {
                     let tx_p = tx.clone();
                     let tx_l = tx;
                     let res = flash_to_targets(
@@ -1884,7 +1936,23 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                         move |p| { let _ = tx_p.send(WorkerMsg::Progress(p)); },
                         move |l| { let _ = tx_l.send(WorkerMsg::Log(l)); },
                     )?;
-                    Ok(format!("Zapisano {} ({:.1}s), SHA-256 {}", format_bytes(res.total_bytes_written), res.elapsed_secs, &res.sha256_source[..16]))
+                    if !res.failed_targets.is_empty() {
+                        Ok(JobOutcome::Warning(format!(
+                            "{}: {} ok, {} {}",
+                            t(lang, "Częściowy zapis", "Partial flash"),
+                            res.verified_targets.len(),
+                            res.failed_targets.len(),
+                            t(lang, "z błędem", "failed")
+                        )))
+                    } else {
+                        Ok(JobOutcome::Success(format!(
+                            "{} {} ({:.1}s), SHA-256 {}",
+                            t(lang, "Zapisano", "Flashed"),
+                            format_bytes(res.total_bytes_written),
+                            res.elapsed_secs,
+                            &res.sha256_source[..16]
+                        )))
+                    }
                 });
             }
             ID_ETCHER_BTN_FLASH_URL => {
@@ -2001,11 +2069,12 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                     custom_label: get_text(dlg(hwnd, ID_VTOY_EDIT_LABEL)),
                     no_usb_check: is_checked(dlg(hwnd, ID_VTOY_CHK_NOUSB)),
                 };
-                spawn_job(state, t(state.lang, "Uruchamianie Ventoy2Disk…", "Running Ventoy2Disk…"), true, move |tx, _c| {
+                spawn_job(state, t(state.lang, "Uruchamianie Ventoy2Disk…", "Running Ventoy2Disk…"), true, move |tx, cancel| {
                     let tx_p = tx.clone();
                     let tx_l = tx.clone();
                     let res = run_ventoy2disk(
                         &opts,
+                        &cancel,
                         move |p| { let _ = tx_p.send(WorkerMsg::Progress(p)); },
                         move |l| { let _ = tx_l.send(WorkerMsg::Log(l)); },
                     )?;
@@ -2291,16 +2360,27 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 let st_txt = format!("{} {}…", t(state.lang, "Odpytywanie Microsoft (Fido) dla", "Querying Microsoft (Fido) for"), ver);
                 set_text(dlg(hwnd, ID_DL_STATUS), &st_txt);
                 let ver_owned = ver.to_string();
-                spawn_job(state, &st_txt, true, move |tx, _c| {
-                    let url = resolve_windows_iso_url_via_fido(&ver_owned, "Latest", "Home/Pro", lang_s, arch_s)?;
-                    let fname = suggest_filename_from_url(&url, None);
-                    let _ = tx.send(WorkerMsg::ResolvedUrl {
-                        url,
-                        filename: fname.clone(),
-                        sha256: None,
-                        status: format!("Gotowy: {}", fname),
-                    });
-                    Ok(format!("Pobrano link Microsoft dla {} ({})", ver_owned, fname))
+                let lang = state.lang;
+                spawn_outcome_job(state, &st_txt, true, move |tx, _c| {
+                    match resolve_windows_iso_url_via_fido(&ver_owned, "Latest", "Home/Pro", lang_s, arch_s) {
+                        Ok(url) => {
+                            let fname = suggest_filename_from_url(&url, None);
+                            let _ = tx.send(WorkerMsg::ResolvedUrl {
+                                url,
+                                filename: fname.clone(),
+                                sha256: None,
+                                status: format!("{}: {}", t(lang, "Gotowy", "Ready"), fname),
+                            });
+                            Ok(JobOutcome::Success(format!(
+                                "{} {} ({})",
+                                t(lang, "Pobrano link Microsoft dla", "Resolved Microsoft URL for"),
+                                ver_owned,
+                                fname
+                            )))
+                        }
+                        Err(e) if e.contains("Sentinel") => Ok(JobOutcome::Warning(e)),
+                        Err(e) => Err(e),
+                    }
                 });
             }
             ID_DL_BTN_COPY_URL => {
@@ -2368,8 +2448,10 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 let exp_sha = state.dl_expected_sha256.clone();
                 let auto_load = is_checked(dlg(hwnd, ID_DL_CHK_AUTOLOAD));
                 let is_ventoy = id == ID_DL_BTN_TO_VENTOY;
-                set_text(dlg(hwnd, ID_DL_STATUS), &format!("{} {}…", t(state.lang, "Pobieranie", "Downloading"), fname));
-                spawn_job(state, &format!("Pobieranie {}…", fname), false, move |tx, cancel| {
+                let lang = state.lang;
+                let dl_lbl = format!("{} {}…", t(lang, "Pobieranie", "Downloading"), fname);
+                set_text(dlg(hwnd, ID_DL_STATUS), &dl_lbl);
+                spawn_outcome_job(state, &dl_lbl, false, move |tx, cancel| {
                     let tx_p = tx.clone();
                     let tx_l = tx.clone();
                     let res = download_url_to_file(
@@ -2380,18 +2462,31 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                         move |p| { let _ = tx_p.send(WorkerMsg::Progress(p)); },
                         move |l| { let _ = tx_l.send(WorkerMsg::Log(l)); },
                     )?;
+                    if res.sha256_verified == Some(false) {
+                        return Ok(JobOutcome::Error(format!(
+                            "{} ({})",
+                            t(lang, "Niezgodna suma SHA-256 pobranego pliku!", "Downloaded file SHA-256 mismatch!"),
+                            out_path.display()
+                        )));
+                    }
                     if is_ventoy {
                         let _ = tx.send(WorkerMsg::RefreshVentoyList);
                     }
                     if auto_load {
                         let _ = tx.send(WorkerMsg::DownloadedIso(out_path.clone()));
                     }
-                    let sha_note = match res.sha256_verified {
-                        Some(true) => " (SHA-256 ✓)",
-                        Some(false) => " (SHA-256 ✗ NIEZGODNY!)",
-                        None => "",
+                    let sha_note = if res.sha256_verified == Some(true) {
+                        " (SHA-256 ✓)"
+                    } else {
+                        ""
                     };
-                    Ok(format!("Pobrano {} → {}{}", format_bytes(res.bytes_written), out_path.display(), sha_note))
+                    Ok(JobOutcome::Success(format!(
+                        "{} {} → {}{}",
+                        t(lang, "Pobrano", "Downloaded"),
+                        format_bytes(res.bytes_written),
+                        out_path.display(),
+                        sha_note
+                    )))
                 });
             }
 
@@ -2476,11 +2571,20 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 } else {
                     PathBuf::from(raw)
                 };
-                spawn_job(state, t(state.lang, "Obliczanie sum MD5 / SHA-1 / SHA-256 / SHA-512…", "Computing MD5 / SHA-1 / SHA-256 / SHA-512…"), false, move |tx, cancel| {
+                let expected = get_text(dlg(hwnd, ID_TOOL_EXPECTED));
+                let lang = state.lang;
+                spawn_outcome_job(state, t(lang, "Obliczanie sum MD5 / SHA-1 / SHA-256 / SHA-512…", "Computing MD5 / SHA-1 / SHA-256 / SHA-512…"), false, move |tx, cancel| {
                     let tx_p = tx.clone();
                     let res = compute_file_hashes(&p, &cancel, move |pr| { let _ = tx_p.send(WorkerMsg::Progress(pr)); })?;
+                    let outcome = if expected.trim().is_empty() {
+                        JobOutcome::Success(t(lang, "Obliczono sumy kontrolne.", "Checksums computed.").to_string())
+                    } else if let Some(m) = res.matches_expected(&expected) {
+                        JobOutcome::Success(format!("{} ({})", t(lang, "Suma kontrolna zgodna", "Checksum matched"), m))
+                    } else {
+                        JobOutcome::Warning(t(lang, "Suma kontrolna NIEZGODNA z oczekiwanym hashem!", "Checksum MISMATCH against expected hash!").to_string())
+                    };
                     let _ = tx.send(WorkerMsg::HashResult(res));
-                    Ok("Obliczono sumy kontrolne.".to_string())
+                    Ok(outcome)
                 });
             }
             ID_TOOL_BTN_COPY_SHA => {
@@ -2499,14 +2603,32 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 } else {
                     0u32
                 };
-                spawn_job(state, t(state.lang, "Skanowanie powierzchni nośnika…", "Scanning drive surface…"), false, move |tx, cancel| {
+                let lang = state.lang;
+                spawn_outcome_job(state, t(lang, "Skanowanie powierzchni nośnika…", "Scanning drive surface…"), false, move |tx, cancel| {
                     let tx_p = tx.clone();
                     let tx_l = tx;
                     let rep = scan_bad_blocks(d.disk_number, d.size_bytes, passes, &cancel, move |pr| { let _ = tx_p.send(WorkerMsg::Progress(pr)); }, move |l| { let _ = tx_l.send(WorkerMsg::Log(l)); })?;
                     if rep.fake_capacity_detected {
-                        Ok(format!("Wykryto podrobioną pojemność! Rzeczywisty rozmiar ~{}", format_bytes(rep.estimated_real_bytes.unwrap_or(0))))
+                        Ok(JobOutcome::Error(format!(
+                            "{} ~{}",
+                            t(lang, "Wykryto podrobioną pojemność! Rzeczywisty rozmiar", "Fake USB capacity detected! Real size"),
+                            format_bytes(rep.estimated_real_bytes.unwrap_or(0))
+                        )))
+                    } else if rep.bad_blocks > 0 {
+                        Ok(JobOutcome::Warning(format!(
+                            "{} {}, {}: {}",
+                            t(lang, "Przeskanowano", "Scanned"),
+                            format_bytes(rep.total_bytes_scanned),
+                            t(lang, "wykryte błędy", "errors found"),
+                            rep.bad_blocks
+                        )))
                     } else {
-                        Ok(format!("Przeskanowano {}, błędów: {}", format_bytes(rep.total_bytes_scanned), rep.bad_blocks))
+                        Ok(JobOutcome::Success(format!(
+                            "{} {} ({})",
+                            t(lang, "Przeskanowano", "Scanned"),
+                            format_bytes(rep.total_bytes_scanned),
+                            t(lang, "0 błędów", "0 errors")
+                        )))
                     }
                 });
             }
@@ -2818,12 +2940,16 @@ fn poll_worker_messages() {
                     append_log(state, &format!("Załadowano do zakładek 1, 3 i 6: {}", path.display()));
                 }
                 WorkerMsg::RefreshVentoyList => refresh_v = true,
-                WorkerMsg::Done(res) => {
+                WorkerMsg::Done(outcome) => {
+                    let last_pct = match state.progress_visual {
+                        ProgressVisual::Determinate(p) => p,
+                        _ => 0,
+                    };
                     state.busy = false;
                     set_text(state.lbl_metrics, "");
                     repaint_dock = true;
-                    match res {
-                        Ok(summary) => {
+                    match outcome {
+                        JobOutcome::Success(summary) => {
                             state.progress_visual = ProgressVisual::Success;
                             set_text(state.lbl_status, &format!("✓ {}", summary));
                             if state.active_tab == 4 {
@@ -2831,14 +2957,52 @@ fn poll_worker_messages() {
                             }
                             append_log(state, &format!("OK: {}", summary));
                         }
-                        Err(e) => {
+                        JobOutcome::Cancelled(summary) => {
+                            state.progress_visual = ProgressVisual::Cancelled(last_pct);
+                            set_text(state.lbl_status, &format!("■ {}", summary));
+                            if state.active_tab == 4 {
+                                set_text(dlg(state.hwnd, ID_DL_STATUS), &summary);
+                            }
+                            if state.mark_report.is_none() {
+                                let cur_mark = get_text(dlg(state.hwnd, ID_MARK_EDIT_OUT));
+                                if cur_mark.contains("Przygotowanie") || cur_mark.contains("Preparing") {
+                                    set_text(
+                                        dlg(state.hwnd, ID_MARK_EDIT_OUT),
+                                        t(
+                                            state.lang,
+                                            "■ Benchmark przerwany przez użytkownika.",
+                                            "■ Benchmark stopped by user.",
+                                        ),
+                                    );
+                                }
+                            }
+                            append_log(
+                                state,
+                                &format!("{}: {}", t(state.lang, "PRZERWANO", "STOPPED"), summary),
+                            );
+                        }
+                        JobOutcome::Warning(summary) => {
+                            state.progress_visual = ProgressVisual::Warning;
+                            set_text(state.lbl_status, &format!("⚠ {}", summary));
+                            if state.active_tab == 4 {
+                                set_text(dlg(state.hwnd, ID_DL_STATUS), &summary);
+                            }
+                            append_log(
+                                state,
+                                &format!("{}: {}", t(state.lang, "UWAGA", "WARN"), summary),
+                            );
+                        }
+                        JobOutcome::Error(e) => {
                             state.progress_visual = ProgressVisual::Error;
-                            let first = e.lines().next().unwrap_or("Błąd");
+                            let first = e.lines().next().unwrap_or(t(state.lang, "Błąd", "Error"));
                             set_text(state.lbl_status, &format!("✗ {}", first));
                             if state.active_tab == 4 {
                                 set_text(dlg(state.hwnd, ID_DL_STATUS), first);
                             }
-                            append_log(state, &format!("BŁĄD: {}", e));
+                            append_log(
+                                state,
+                                &format!("{}: {}", t(state.lang, "BŁĄD", "ERROR"), e),
+                            );
                         }
                     }
                 }
@@ -2905,6 +3069,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             br = st.dock_brush;
                             txt_clr = match st.progress_visual {
                                 ProgressVisual::Success => rgb(52, 211, 153),
+                                ProgressVisual::Warning => rgb(252, 211, 77),
+                                ProgressVisual::Cancelled(_) => rgb(203, 213, 225),
                                 ProgressVisual::Error => rgb(252, 165, 165),
                                 _ => CLR_WHITE,
                             };
@@ -3246,6 +3412,42 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
         return Err(format!("TEST 9C FAILED: Expected PL tab label, got '{}'", pl_lbl));
     }
     println!("[PASS] 9  Live PL ↔ EN toggle preserves state & DiskMark results");
+
+    // 10. User cancellation must finish as calm Cancelled state (NOT red Error) and clean temp file
+    unsafe {
+        SendMessageW(dlg(hwnd, ID_MARK_COMBO_PROFILE), CB_SETCURSEL, 0, 0); // Default 4 rows
+        SendMessageW(dlg(hwnd, ID_MARK_COMBO_SIZE), CB_SETCURSEL, 1, 0);    // 256 MiB
+        SendMessageW(dlg(hwnd, ID_MARK_COMBO_PASSES), CB_SETCURSEL, 2, 0);  // 3 passes
+        SendMessageW(dlg(hwnd, ID_MARK_COMBO_TIME), CB_SETCURSEL, 1, 0);    // 3 s
+    }
+    handle_command(hwnd, ID_MARK_BTN_START, 0);
+    let cancel_at = std::time::Instant::now() + std::time::Duration::from_millis(350);
+    while std::time::Instant::now() < cancel_at {
+        pump_messages(10);
+        poll_worker_messages();
+        thread::sleep(std::time::Duration::from_millis(30));
+    }
+    handle_command(hwnd, ID_BTN_CANCEL, 0);
+    if !wait_until_idle(20) {
+        return Err("TEST 10 FAILED: Benchmark did not stop after Cancel".to_string());
+    }
+    let (pv_after, st_txt) = APP.with(|cell| {
+        let g = cell.borrow();
+        let st = g.as_ref().unwrap();
+        (st.progress_visual, get_text(st.lbl_status))
+    });
+    if !matches!(pv_after, ProgressVisual::Cancelled(_)) {
+        return Err("TEST 10A FAILED: User cancellation did not produce ProgressVisual::Cancelled".to_string());
+    }
+    if !st_txt.starts_with('■') || st_txt.contains('✗') || st_txt.contains("BŁĄD") {
+        return Err(format!("TEST 10B FAILED: Cancellation status text looks like error: '{}'", st_txt));
+    }
+    let cancel_png = std::env::temp_dir().join("omniflash_cancelled_dock.png");
+    unsafe { InvalidateRect(hwnd, null(), 0); UpdateWindow(hwnd); }
+    pump_messages(20);
+    thread::sleep(std::time::Duration::from_millis(120));
+    let _ = screenshot::capture_window_to_png(hwnd, &cancel_png);
+    println!("[PASS] 10 User cancellation finishes in neutral ■ PRZERWANO state (no red error)");
 
     let _ = std::fs::remove_file(&tmp_iso);
     unsafe { DestroyWindow(hwnd) };

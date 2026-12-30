@@ -188,6 +188,9 @@ where
     if total_written == 0 {
         return Err("Source produced 0 bytes — nothing written.".to_string());
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operation cancelled by user.".to_string());
+    }
 
     // Full post-flush SHA-256 verification pass (cache-bypassed FILE_FLAG_NO_BUFFERING)
     let mut verified_targets = Vec::new();
@@ -231,6 +234,13 @@ where
                 on_log(format!("Safely ejected PhysicalDrive{}", dn));
             }
         }
+    }
+
+    if verified_targets.is_empty() && !failed_disks.is_empty() {
+        return Err(format!(
+            "Write/verify failed on PhysicalDrive{}: {}",
+            failed_disks[0].0, failed_disks[0].1
+        ));
     }
 
     Ok(FlashResult {
@@ -341,6 +351,8 @@ where
 
     while done < total_bytes {
         if cancel.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = std::fs::remove_file(out_path);
             return Err("Backup cancelled by user.".to_string());
         }
         let rem = (total_bytes - done) as usize;

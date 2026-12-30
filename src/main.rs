@@ -274,7 +274,7 @@ fn main() {
     if args.iter().any(|a| a == "--test-ui") {
         match ui::run_automated_ui_tests(elevated) {
             Ok(()) => {
-                println!("ALL E2E GUI TESTS PASSED (9/9)");
+                println!("ALL E2E GUI TESTS PASSED (10/10)");
                 std::process::exit(0);
             }
             Err(e) => {

@@ -210,11 +210,13 @@ pub fn draw_step_card(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProgressVisual {
     Idle,
     Determinate(u32),
     Indeterminate(u32), // animation tick offset 0..100
+    Cancelled(u32),     // stopped by user intent (calm slate, never red error)
+    Warning,            // partial issue / mismatch / external limit (amber)
     Success,
     Error,
 }
@@ -282,6 +284,32 @@ pub fn draw_progress_bar(
                 }
             }
         }
+        ProgressVisual::Cancelled(pct) => {
+            let p = pct.min(100);
+            if p > 0 {
+                let fill_w = ((inner_w as u64 * p as u64) / 100) as i32;
+                let frc = RECT {
+                    left: rc.left + 1,
+                    top: rc.top + 1,
+                    right: (rc.left + 1 + fill_w).min(rc.right - 1),
+                    bottom: rc.bottom - 1,
+                };
+                draw_rounded_box(hdc, &frc, rad, rgb(71, 85, 105), rgb(100, 116, 139), 1);
+                draw_text_in(hdc, rc, &format!("{}% · ■", p), font, rgb(226, 232, 240), DT_CENTER);
+            } else {
+                draw_text_in(hdc, rc, "■", font, rgb(203, 213, 225), DT_CENTER);
+            }
+        }
+        ProgressVisual::Warning => {
+            let frc = RECT {
+                left: rc.left + 1,
+                top: rc.top + 1,
+                right: rc.right - 1,
+                bottom: rc.bottom - 1,
+            };
+            draw_rounded_box(hdc, &frc, rad, CLR_WARNING, CLR_WARNING, 1);
+            draw_text_in(hdc, rc, "!", font, CLR_HEADER_BG, DT_CENTER);
+        }
         ProgressVisual::Success => {
             let frc = RECT {
                 left: rc.left + 1,
@@ -331,6 +359,22 @@ pub fn draw_operations_dock(
         )
     } else {
         match state {
+            ProgressVisual::Cancelled(_) => (
+                rgb(100, 116, 139),
+                rgb(100, 116, 139),
+                1,
+                rgb(71, 85, 105),
+                rgb(241, 245, 249),
+                if is_pl { "■ PRZERWANO" } else { "■ STOPPED" },
+            ),
+            ProgressVisual::Warning => (
+                CLR_WARNING,
+                CLR_WARNING,
+                1,
+                CLR_WARNING,
+                CLR_HEADER_BG,
+                if is_pl { "⚠ UWAGA" } else { "⚠ WARNING" },
+            ),
             ProgressVisual::Success => (
                 CLR_SUCCESS,
                 CLR_SUCCESS,
