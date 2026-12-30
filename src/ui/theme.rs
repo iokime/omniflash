@@ -64,6 +64,17 @@ pub fn lighten(c: COLORREF, amount: u8) -> COLORREF {
     rgb(r, g, b)
 }
 
+fn pulse_wave(tick: u32, period: u32) -> f32 {
+    let p = period.max(2);
+    let m = tick % p;
+    let half = p / 2;
+    if m < half {
+        m as f32 / half.max(1) as f32
+    } else {
+        (p - m) as f32 / (p - half).max(1) as f32
+    }
+}
+
 pub fn scale_px(dpi: u32, px: i32) -> i32 {
     (px * dpi as i32) / 96
 }
@@ -227,6 +238,8 @@ pub fn draw_progress_bar(
     rc: &RECT,
     accent: COLORREF,
     state: ProgressVisual,
+    busy: bool,
+    anim_tick: u32,
     font: HFONT,
 ) {
     let rad = scale_px(dpi, 8);
@@ -247,6 +260,33 @@ pub fn draw_progress_bar(
                     bottom: rc.bottom - 1,
                 };
                 draw_rounded_box(hdc, &frc, rad, accent, accent, 1);
+                // Moving shimmer sheen inside filled bar while busy so user sees live activity
+                if busy && fill_w > scale_px(dpi, 16) {
+                    let seg_w = (fill_w / 3).clamp(scale_px(dpi, 32), scale_px(dpi, 150));
+                    let travel = (fill_w + seg_w).max(1);
+                    let pos = ((anim_tick as i32 * scale_px(dpi, 9)) % travel) - seg_w;
+                    let sl = (frc.left + 2 + pos).max(frc.left + 2);
+                    let sr = (frc.left + 2 + pos + seg_w).min(frc.right - 2);
+                    if sr > sl {
+                        let sheen1 = RECT {
+                            left: sl,
+                            top: frc.top + 1,
+                            right: sr,
+                            bottom: frc.bottom - 1,
+                        };
+                        fill_rect_color(hdc, &sheen1, lighten(accent, 22));
+                        let core_pad = (sr - sl) / 4;
+                        if sr - sl > core_pad * 2 + 4 {
+                            let sheen2 = RECT {
+                                left: sl + core_pad,
+                                top: frc.top + 1,
+                                right: sr - core_pad,
+                                bottom: frc.bottom - 1,
+                            };
+                            fill_rect_color(hdc, &sheen2, lighten(accent, 46));
+                        }
+                    }
+                }
                 if frc.right - frc.left > scale_px(dpi, 12) {
                     let hi_rc = RECT {
                         left: frc.left + scale_px(dpi, 3),
@@ -254,15 +294,33 @@ pub fn draw_progress_bar(
                         right: frc.right - scale_px(dpi, 3),
                         bottom: (frc.top + 1 + hi_h).min(frc.bottom - 1),
                     };
-                    fill_rect_color(hdc, &hi_rc, lighten(accent, 32));
+                    fill_rect_color(hdc, &hi_rc, lighten(accent, 34));
+                }
+            }
+            // Subtle traveling pulse on the dark track at 0..3% so even the very start feels alive
+            if busy && p <= 3 {
+                let seg_w = scale_px(dpi, 110).min(inner_w / 3).max(scale_px(dpi, 40));
+                let travel = (inner_w + seg_w).max(1);
+                let pos = ((anim_tick as i32 * scale_px(dpi, 11)) % travel) - seg_w;
+                let l = (rc.left + 1 + pos).max(rc.left + 1);
+                let r = (rc.left + 1 + pos + seg_w).min(rc.right - 1);
+                if r > l {
+                    draw_rounded_box(
+                        hdc,
+                        &RECT { left: l, top: rc.top + 1, right: r, bottom: rc.bottom - 1 },
+                        rad,
+                        darken(accent, 0.55),
+                        darken(accent, 0.65),
+                        1,
+                    );
                 }
             }
             draw_text_in(hdc, rc, &format!("{}%", p), font, CLR_WHITE, DT_CENTER);
         }
         ProgressVisual::Indeterminate(phase) => {
-            let seg_w = (inner_w / 4).max(scale_px(dpi, 60));
+            let seg_w = (inner_w / 4).max(scale_px(dpi, 68));
             let travel = (inner_w + seg_w).max(1);
-            let pos = ((phase as i32 * 8) % travel) - seg_w;
+            let pos = ((phase as i32 * scale_px(dpi, 11)) % travel) - seg_w;
             let l = (rc.left + 1 + pos).max(rc.left + 1);
             let r = (rc.left + 1 + pos + seg_w).min(rc.right - 1);
             if r > l {
@@ -273,6 +331,14 @@ pub fn draw_progress_bar(
                     bottom: rc.bottom - 1,
                 };
                 draw_rounded_box(hdc, &frc, rad, accent, accent, 1);
+                let core_pad = (r - l) / 4;
+                if r - l > core_pad * 2 + 6 {
+                    fill_rect_color(
+                        hdc,
+                        &RECT { left: l + core_pad, top: rc.top + 2, right: r - core_pad, bottom: rc.bottom - 2 },
+                        lighten(accent, 38),
+                    );
+                }
                 if r - l > scale_px(dpi, 12) {
                     let hi_rc = RECT {
                         left: frc.left + scale_px(dpi, 3),
@@ -280,7 +346,7 @@ pub fn draw_progress_bar(
                         right: frc.right - scale_px(dpi, 3),
                         bottom: (frc.top + 1 + hi_h).min(frc.bottom - 1),
                     };
-                    fill_rect_color(hdc, &hi_rc, lighten(accent, 32));
+                    fill_rect_color(hdc, &hi_rc, lighten(accent, 42));
                 }
             }
         }
@@ -341,21 +407,25 @@ pub fn draw_operations_dock(
     accent: COLORREF,
     busy: bool,
     state: ProgressVisual,
+    anim_tick: u32,
+    elapsed_secs: Option<u64>,
     is_pl: bool,
     font_badge: HFONT,
     font_title: HFONT,
 ) {
     let s = |v: i32| scale_px(dpi, v);
+    let pulse = pulse_wave(anim_tick, 24);
 
     let (sep_color, border_color, border_w, pill_bg, pill_fg, pill_text) = if busy {
-        let active_clr = lighten(accent, 28);
+        let active_clr = lighten(accent, 20);
+        let pill_pulse = lighten(accent, (pulse * 22.0) as u8);
         (
             active_clr,
-            active_clr,
+            lighten(accent, 24),
             2,
-            accent,
+            pill_pulse,
             CLR_WHITE,
-            if is_pl { "▶ W TOKU" } else { "▶ RUNNING" },
+            if is_pl { "W TOKU" } else { "RUNNING" },
         )
     } else {
         match state {
@@ -411,7 +481,7 @@ pub fn draw_operations_dock(
     };
     fill_rect_color(hdc, &zone_rc, CLR_DOCK_ZONE);
 
-    // State-reactive 3px structural separator bar
+    // State-reactive 3px structural separator bar (+ traveling light pulse while busy)
     let sep_rc = RECT {
         left: 0,
         top: s(524),
@@ -419,6 +489,20 @@ pub fn draw_operations_dock(
         bottom: s(527),
     };
     fill_rect_color(hdc, &sep_rc, sep_color);
+    if busy && client_w > 0 {
+        let beam_w = s(180);
+        let travel = (client_w + beam_w).max(1);
+        let pos = ((anim_tick as i32 * s(18)) % travel) - beam_w;
+        let bl = pos.max(0);
+        let br = (pos + beam_w).min(client_w);
+        if br > bl {
+            fill_rect_color(
+                hdc,
+                &RECT { left: bl, top: s(524), right: br, bottom: s(527) },
+                lighten(accent, 65),
+            );
+        }
+    }
 
     // Operations console card
     let card_rc = RECT {
@@ -465,7 +549,7 @@ pub fn draw_operations_dock(
     };
     fill_rect_color(hdc, &hdr_div, CLR_DOCK_BORDER);
 
-    // State pill badge
+    // State pill badge (+ 3 animated GDI activity dots while busy)
     let pill_rc = RECT {
         left: s(26),
         top: s(542),
@@ -473,13 +557,38 @@ pub fn draw_operations_dock(
         bottom: s(562),
     };
     draw_rounded_box(hdc, &pill_rc, s(6), pill_bg, pill_bg, 1);
-    draw_text_in(hdc, &pill_rc, pill_text, font_badge, pill_fg, DT_CENTER);
+    if busy {
+        let active_dot = ((anim_tick / 3) % 3) as usize;
+        for di in 0..3usize {
+            let dx = 34 + (di as i32) * 7;
+            let dot_clr = if di == active_dot {
+                CLR_WHITE
+            } else {
+                lighten(accent, 45)
+            };
+            fill_rect_color(
+                hdc,
+                &RECT { left: s(dx), top: s(550), right: s(dx + 4), bottom: s(554) },
+                dot_clr,
+            );
+        }
+        draw_text_in(
+            hdc,
+            &RECT { left: s(56), top: s(542), right: s(134), bottom: s(562) },
+            pill_text,
+            font_badge,
+            pill_fg,
+            DT_CENTER,
+        );
+    } else {
+        draw_text_in(hdc, &pill_rc, pill_text, font_badge, pill_fg, DT_CENTER);
+    }
 
     // Section title
     let title_rc = RECT {
         left: s(148),
         top: s(538),
-        right: s(560),
+        right: s(320),
         bottom: s(566),
     };
     draw_text_in(
@@ -494,6 +603,21 @@ pub fn draw_operations_dock(
         CLR_WHITE,
         DT_LEFT,
     );
+
+    // Live elapsed timer pill while busy (proves UI is alive even during external tools)
+    if busy {
+        if let Some(secs) = elapsed_secs {
+            let t_rc = RECT {
+                left: s(326),
+                top: s(542),
+                right: s(404),
+                bottom: s(562),
+            };
+            draw_rounded_box(hdc, &t_rc, s(6), CLR_TERM_BG, CLR_DOCK_BORDER, 1);
+            let txt = format!("⏱ {:02}:{:02}", secs / 60, secs % 60);
+            draw_text_in(hdc, &t_rc, &txt, font_badge, CLR_DOCK_METRICS, DT_CENTER);
+        }
+    }
 
     // Recessed terminal log frame (ID_EDIT_LOG sits cleanly inside without 3D edge)
     let term_rc = RECT {
@@ -728,6 +852,8 @@ pub fn draw_diskmark_bars(
     hdc: HDC,
     dpi: u32,
     report: Option<&crate::core::diskmark::DiskMarkReport>,
+    busy: bool,
+    anim_tick: u32,
     is_pl: bool,
     font_badge: HFONT,
     font_sub: HFONT,
@@ -885,9 +1011,10 @@ pub fn draw_diskmark_bars(
         }
     };
 
-    let draw_single_bar = |y: i32, h: i32, metric: Option<crate::core::diskmark::IoMetric>, clr: COLORREF, hi: COLORREF, txt_out_clr: COLORREF, txt_in_clr: COLORREF| {
-        if let Some(m) = metric {
-            let bar_r = map_x(m.mb_s).max(plot_left + 4);
+    let draw_single_bar = |y: i32, h: i32, metric: Option<crate::core::diskmark::IoMetric>, live_mb: Option<f64>, clr: COLORREF, hi: COLORREF, txt_out_clr: COLORREF, txt_in_clr: COLORREF| {
+        if let Some(mb_val) = live_mb.or_else(|| metric.map(|m| m.mb_s)) {
+            let is_live = live_mb.is_some();
+            let bar_r = map_x(mb_val).max(plot_left + 4);
             let brc = RECT {
                 left: s(plot_left) + s(1).max(1),
                 top: s(y),
@@ -895,6 +1022,20 @@ pub fn draw_diskmark_bars(
                 bottom: s(y + h),
             };
             draw_rounded_box(hdc, &brc, s(3), clr, clr, 1);
+            if is_live && brc.right - brc.left > s(12) {
+                let bw = brc.right - brc.left;
+                let sw = (bw / 3).clamp(s(20), s(90));
+                let pos = ((anim_tick as i32 * s(8)) % (bw + sw).max(1)) - sw;
+                let sl = (brc.left + pos).max(brc.left + 1);
+                let sr = (brc.left + pos + sw).min(brc.right - 1);
+                if sr > sl {
+                    fill_rect_color(
+                        hdc,
+                        &RECT { left: sl, top: brc.top + 1, right: sr, bottom: brc.bottom - 1 },
+                        hi,
+                    );
+                }
+            }
             if brc.right - brc.left > s(8) {
                 fill_rect_color(
                     hdc,
@@ -902,7 +1043,11 @@ pub fn draw_diskmark_bars(
                     hi,
                 );
             }
-            let lbl = format_val(m);
+            let lbl = if is_live {
+                format!("{:.1} MB/s…", mb_val)
+            } else {
+                format_val(metric.unwrap())
+            };
             if bar_r < plot_right - 150 {
                 draw_text_in(
                     hdc,
@@ -929,9 +1074,23 @@ pub fn draw_diskmark_bars(
         let count = rep.rows.len().clamp(1, 4);
         let (row_step, bar_h, gap) = if count <= 2 { (58i32, 21i32, 3i32) } else { (31i32, 13i32, 2i32) };
         let start_y = if count <= 2 { 318i32 } else { 313i32 };
+        let any_data = rep.rows.iter().any(|r| r.read.is_some() || r.write.is_some()) || rep.active_step.is_some();
 
         for (i, row) in rep.rows.iter().take(4).enumerate() {
             let ry = start_y + (i as i32) * row_step;
+            let row_center_h = bar_h * 2 + gap;
+            let active_for_row = if busy {
+                rep.active_step.filter(|&(ri, _, _)| ri == i)
+            } else {
+                None
+            };
+            if active_for_row.is_some() {
+                fill_rect_color(
+                    hdc,
+                    &RECT { left: s(32), top: s(ry - 1), right: s(plot_right), bottom: s(ry + row_center_h + 1) },
+                    rgb(24, 38, 66),
+                );
+            }
             // Subtle row divider
             if i > 0 {
                 fill_rect_color(
@@ -940,22 +1099,54 @@ pub fn draw_diskmark_bars(
                     rgb(30, 41, 59),
                 );
             }
-            let row_center_h = bar_h * 2 + gap;
+            let (lbl_txt, lbl_clr) = if let Some((_, is_wr, _)) = active_for_row {
+                let prefix = if (anim_tick / 5) % 2 == 0 { "▶ " } else { "  " };
+                (format!("{}{}", prefix, row.label), if is_wr { clr_write_hi } else { clr_read_hi })
+            } else {
+                (row.label.clone(), rgb(226, 232, 240))
+            };
             draw_text_in(
                 hdc,
-                &RECT { left: s(38), top: s(ry), right: s(144), bottom: s(ry + row_center_h) },
-                &row.label,
+                &RECT { left: s(36), top: s(ry), right: s(144), bottom: s(ry + row_center_h) },
+                &lbl_txt,
                 font_bold,
-                rgb(226, 232, 240),
+                lbl_clr,
                 DT_LEFT | 0x8000,
             );
-            draw_single_bar(ry, bar_h, row.read, clr_read, clr_read_hi, clr_read_txt, CLR_WHITE);
-            draw_single_bar(ry + bar_h + gap, bar_h, row.write, clr_write, clr_write_hi, clr_write_txt, rgb(15, 23, 42));
+            let live_r = active_for_row.and_then(|(_, is_wr, mb)| if !is_wr { Some(mb) } else { None });
+            let live_w = active_for_row.and_then(|(_, is_wr, mb)| if is_wr { Some(mb) } else { None });
+            draw_single_bar(ry, bar_h, row.read, live_r, clr_read, clr_read_hi, clr_read_txt, CLR_WHITE);
+            draw_single_bar(ry + bar_h + gap, bar_h, row.write, live_w, clr_write, clr_write_hi, clr_write_txt, rgb(15, 23, 42));
         }
 
         // Overlay faint dashed reference ticks across the bars so exact HDD/SSD/NVMe thresholds stay visible
         for i in 0..4 {
             draw_dashed_vline(xs[i], plot_top, plot_bottom, markers[i].line_clr);
+        }
+
+        if busy && !any_data {
+            let banner = RECT { left: s(340), top: s(357), right: s(788), bottom: s(389) };
+            draw_rounded_box(hdc, &banner, s(6), rgb(15, 23, 42), clr_read, 1);
+            let sw = s(90);
+            let bw = banner.right - banner.left - 4;
+            let pos = ((anim_tick as i32 * s(9)) % (bw + sw).max(1)) - sw;
+            let l = (banner.left + 2 + pos).max(banner.left + 2);
+            let r = (banner.left + 2 + pos + sw).min(banner.right - 2);
+            if r > l {
+                fill_rect_color(hdc, &RECT { left: l, top: banner.bottom - s(4), right: r, bottom: banner.bottom - 2 }, clr_read_hi);
+            }
+            draw_text_in(
+                hdc,
+                &banner,
+                if is_pl {
+                    "Przygotowywanie pliku testowego Direct I/O…"
+                } else {
+                    "Preparing Direct I/O test file…"
+                },
+                font_sub,
+                clr_read_txt,
+                DT_CENTER,
+            );
         }
     } else {
         // Empty state still displays full labeled tracks & HDD/SSD/NVMe reference grid

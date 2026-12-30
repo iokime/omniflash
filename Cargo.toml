@@ -1,6 +1,6 @@
 [package]
 name = "omniflash"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2021"
 description = "OmniFlash — Lightweight single-file portable 3-in-1 USB Studio combining balenaEtcher, Ventoy, and Rufus for Windows 10/11 (x64)"
 license = "GPL-3.0-or-later"

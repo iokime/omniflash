@@ -322,6 +322,7 @@ struct AppState {
     worker_tx: Sender<WorkerMsg>,
     cancel_flag: Arc<AtomicBool>,
     busy: bool,
+    job_started_at: Option<std::time::Instant>,
     progress_visual: ProgressVisual,
     anim_tick: u32,
     log_lines: Vec<String>,
@@ -531,6 +532,35 @@ fn invalidate_dock(state: &AppState) {
         InvalidateRect(dlg(state.hwnd, ID_BTN_CANCEL), null(), 0);
         InvalidateRect(state.lbl_status, null(), 1);
         InvalidateRect(state.lbl_metrics, null(), 1);
+    }
+}
+
+fn invalidate_busy_animation(state: &AppState) {
+    // Repaint only pure GDI regions not covered by child HWNDs (zero flicker!)
+    let hdr_rc = RECT {
+        left: 0,
+        top: s(state.dpi, DOCK_ZONE_Y),
+        right: s(state.dpi, 736),
+        bottom: s(state.dpi, 570),
+    };
+    let prog_rc = RECT {
+        left: s(state.dpi, PROG_X),
+        top: s(state.dpi, PROG_Y),
+        right: s(state.dpi, PROG_X + PROG_W),
+        bottom: s(state.dpi, PROG_Y + PROG_H),
+    };
+    unsafe {
+        InvalidateRect(state.hwnd, &hdr_rc, 0);
+        InvalidateRect(state.hwnd, &prog_rc, 0);
+        if state.active_tab == 5 && state.diag_subtab == 1 {
+            let graph_rc = RECT {
+                left: s(state.dpi, 28),
+                top: s(state.dpi, 284),
+                right: s(state.dpi, 992),
+                bottom: s(state.dpi, 452),
+            };
+            InvalidateRect(state.hwnd, &graph_rc, 0);
+        }
     }
 }
 
@@ -1019,6 +1049,7 @@ where
     }
     let lang = state.lang;
     state.busy = true;
+    state.job_started_at = Some(std::time::Instant::now());
     state.cancel_flag.store(false, Ordering::Relaxed);
     state.progress_visual = if indeterminate {
         ProgressVisual::Indeterminate(0)
@@ -1591,6 +1622,7 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         worker_tx: tx,
         cancel_flag: Arc::new(AtomicBool::new(false)),
         busy: false,
+        job_started_at: None,
         progress_visual: ProgressVisual::Idle,
         anim_tick: 0,
         log_lines: Vec::new(),
@@ -1625,7 +1657,7 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
 }
 
 fn rebuild_language(hwnd: HWND) {
-    let (next_lang, is_admin, tab, diag_sub, logs, last_url, last_fname, last_sha, prev_pv, prev_status, prev_smart, prev_mark, prev_hash) =
+    let (next_lang, is_admin, tab, diag_sub, logs, last_url, last_fname, last_sha, prev_pv, prev_status, prev_smart, prev_mark, prev_hash, prev_started) =
         APP.with(|cell| {
             let mut guard = cell.borrow_mut();
             let st = guard.as_mut().unwrap();
@@ -1647,6 +1679,7 @@ fn rebuild_language(hwnd: HWND) {
             let ps = st.smart_report.clone();
             let pm = st.mark_report.clone();
             let ph = st.last_hash.clone();
+            let pstart = st.job_started_at;
             unsafe {
                 let mut child = windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, 5);
                 while !child.is_null() {
@@ -1662,11 +1695,12 @@ fn rebuild_language(hwnd: HWND) {
                 if !st.dock_brush.is_null() { DeleteObject(st.dock_brush); }
                 if !st.term_brush.is_null() { DeleteObject(st.term_brush); }
             }
-            (nl, adm, tab, ds, logs, lu, lf, ls, pv, pst, ps, pm, ph)
+            (nl, adm, tab, ds, logs, lu, lf, ls, pv, pst, ps, pm, ph, pstart)
         });
     build_controls(hwnd, is_admin, next_lang, tab);
     APP.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
+            st.job_started_at = prev_started;
             st.log_lines = logs;
             let joined = st.log_lines.join("\r\n");
             set_text(st.edit_log, &joined);
@@ -2827,7 +2861,7 @@ fn paint_window_double_buffered(hwnd: HWND) {
                         }
                         1 => {
                             draw_step_card(mem_dc, dpi, 14, 182, 992, 328, "MARK", accent, t(lang, "Benchmark prędkości I/O (CrystalDiskMark)", "I/O Speed Benchmark (CrystalDiskMark)"), t(lang, "Direct I/O (NO_BUFFERING) + Windows IOCP Overlapped", "Direct I/O (NO_BUFFERING) + Windows IOCP Overlapped"), st.font_badge, st.font_title, st.font_sub);
-                            draw_diskmark_bars(mem_dc, dpi, st.mark_report.as_ref(), lang.is_pl(), st.font_badge, st.font_sub, st.font_bold);
+                            draw_diskmark_bars(mem_dc, dpi, st.mark_report.as_ref(), st.busy, st.anim_tick, lang.is_pl(), st.font_badge, st.font_sub, st.font_bold);
                         }
                         _ => {
                             draw_step_card(mem_dc, dpi, 14, 182, 992, 192, &k(1), accent, t(lang, "Sprawdź sumę kontrolną pliku", "Verify file checksum"), t(lang, "Wklej oczekiwany hash — wynik aktualizuje się od razu", "Paste expected hash for instant match check"), st.font_badge, st.font_title, st.font_sub);
@@ -2838,6 +2872,7 @@ fn paint_window_double_buffered(hwnd: HWND) {
             }
 
             // 5. Bottom dark Active Operations Console Dock + custom progress bar
+            let elapsed_s = st.job_started_at.map(|t0| t0.elapsed().as_secs());
             draw_operations_dock(
                 mem_dc,
                 dpi,
@@ -2846,6 +2881,8 @@ fn paint_window_double_buffered(hwnd: HWND) {
                 accent,
                 st.busy,
                 pv,
+                st.anim_tick,
+                elapsed_s,
                 lang.is_pl(),
                 st.font_badge,
                 st.font_title,
@@ -2857,7 +2894,7 @@ fn paint_window_double_buffered(hwnd: HWND) {
                 right: s(dpi, PROG_X + PROG_W),
                 bottom: s(dpi, PROG_Y + PROG_H),
             };
-            draw_progress_bar(mem_dc, dpi, &prog_rc, accent, pv, st.font_badge);
+            draw_progress_bar(mem_dc, dpi, &prog_rc, accent, pv, st.busy, st.anim_tick, st.font_badge);
 
             BitBlt(hdc_screen, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
             SelectObject(mem_dc, old_bmp);
@@ -2876,12 +2913,13 @@ fn poll_worker_messages() {
         let mut repaint_prog = false;
         let mut repaint_dock = false;
 
+        let mut repaint_anim = false;
         if state.busy {
+            state.anim_tick = state.anim_tick.wrapping_add(1);
             if let ProgressVisual::Indeterminate(_) = state.progress_visual {
-                state.anim_tick = state.anim_tick.wrapping_add(1);
                 state.progress_visual = ProgressVisual::Indeterminate(state.anim_tick);
-                repaint_prog = true;
             }
+            repaint_anim = true;
         }
 
         while let Ok(msg) = state.worker_rx.try_recv() {
@@ -2946,6 +2984,7 @@ fn poll_worker_messages() {
                         _ => 0,
                     };
                     state.busy = false;
+                    state.job_started_at = None;
                     set_text(state.lbl_metrics, "");
                     repaint_dock = true;
                     match outcome {
@@ -3010,6 +3049,8 @@ fn poll_worker_messages() {
         }
         if repaint_dock {
             invalidate_dock(state);
+        } else if repaint_anim {
+            invalidate_busy_animation(state);
         } else if repaint_prog {
             invalidate_progress(state);
         }
@@ -3421,11 +3462,16 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
         SendMessageW(dlg(hwnd, ID_MARK_COMBO_TIME), CB_SETCURSEL, 1, 0);    // 3 s
     }
     handle_command(hwnd, ID_MARK_BTN_START, 0);
-    let cancel_at = std::time::Instant::now() + std::time::Duration::from_millis(350);
+    let tick_start = APP.with(|cell| cell.borrow().as_ref().unwrap().anim_tick);
+    let cancel_at = std::time::Instant::now() + std::time::Duration::from_millis(380);
     while std::time::Instant::now() < cancel_at {
         pump_messages(10);
         poll_worker_messages();
         thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let tick_mid = APP.with(|cell| cell.borrow().as_ref().unwrap().anim_tick);
+    if tick_mid <= tick_start {
+        return Err(format!("TEST 10A FAILED: Animation tick did not advance during busy job ({} -> {})", tick_start, tick_mid));
     }
     handle_command(hwnd, ID_BTN_CANCEL, 0);
     if !wait_until_idle(20) {
@@ -3563,6 +3609,8 @@ pub fn run_screenshot_active(is_admin: bool, out_file: &Path) -> Result<(), Stri
     APP.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.busy = true;
+            st.anim_tick = 18;
+            st.job_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(14));
             st.progress_visual = ProgressVisual::Determinate(64);
             set_text(
                 st.lbl_status,

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -218,6 +218,8 @@ pub struct DiskMarkReport {
     pub temp_before_c: Option<i32>,
     pub temp_peak_c: Option<i32>,
     pub rows: Vec<BenchRowResult>,
+    /// Live measurement indicator: `(row_index, is_write, live_mb_s)`.
+    pub active_step: Option<(usize, bool, f64)>,
 }
 
 impl DiskMarkReport {
@@ -373,14 +375,16 @@ fn check_free_space(path: &Path, needed: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn prepare_test_file<L>(
+fn prepare_test_file<P, L>(
     path: &Path,
     size_bytes: u64,
     fill: DataFill,
     cancel: &Arc<AtomicBool>,
+    on_progress: &mut P,
     mut on_log: L,
 ) -> Result<(), String>
 where
+    P: FnMut(FlashProgress),
     L: FnMut(String),
 {
     let w = to_wide(&path.to_string_lossy());
@@ -413,6 +417,8 @@ where
     fill_buffer(buf.as_mut_slice(), fill, 0xCAFE_BABE_DEAD_BEEF);
 
     let mut written_total = 0u64;
+    let start = Instant::now();
+    let mut last_emit = Instant::now();
     let mut res = Ok(());
     while written_total < size_bytes {
         if cancel.load(Ordering::Relaxed) {
@@ -427,6 +433,29 @@ where
             break;
         }
         written_total += to_write as u64;
+        if last_emit.elapsed().as_millis() >= 120 {
+            let secs = start.elapsed().as_secs_f64().max(0.001);
+            let mb_s = (written_total as f64 / 1_000_000.0) / secs;
+            let frac = (written_total as f64 / size_bytes.max(1) as f64).clamp(0.0, 1.0);
+            let eta = if mb_s > 0.1 {
+                Some((((size_bytes.saturating_sub(written_total)) as f64) / (mb_s * 1_000_000.0)) as u64)
+            } else {
+                None
+            };
+            on_progress(FlashProgress {
+                phase: format!(
+                    "DiskMark: przygotowanie pliku ({}/{})",
+                    format_bytes(written_total),
+                    format_bytes(size_bytes)
+                ),
+                bytes_done: written_total,
+                bytes_total: Some(size_bytes),
+                speed_mb_s: mb_s,
+                eta_seconds: eta,
+                percent: Some(1 + (frac * 9.0) as u32),
+            });
+            last_emit = Instant::now();
+        }
     }
     if res.is_ok() {
         unsafe { FlushFileBuffers(h) };
@@ -461,6 +490,7 @@ fn run_iocp_thread(
     thread_idx: usize,
     num_threads: usize,
     cancel: Arc<AtomicBool>,
+    live_bytes: Arc<AtomicU64>,
 ) -> Result<WorkerStats, String> {
     let access = match op {
         PhaseOp::Read => GENERIC_READ,
@@ -608,6 +638,8 @@ fn run_iocp_thread(
     }
 
     let mut stop_issuing = first_err.is_some();
+    let mut pending_live_bytes = 0u64;
+    let mut pending_live_ops = 0u32;
     while in_flight > 0 {
         let mut bytes_tx = 0u32;
         let mut key = 0usize;
@@ -632,6 +664,13 @@ fn run_iocp_thread(
             stats.lat_sum_us += lat_us;
             let bin = (lat_us as usize).min(HIST_BINS - 1);
             stats.hist[bin] = stats.hist[bin].saturating_add(1);
+            pending_live_bytes += bytes_tx as u64;
+            pending_live_ops += 1;
+            if pending_live_bytes >= 262_144 || pending_live_ops >= 16 {
+                live_bytes.fetch_add(pending_live_bytes, Ordering::Relaxed);
+                pending_live_bytes = 0;
+                pending_live_ops = 0;
+            }
         }
 
         if !stop_issuing {
@@ -663,6 +702,9 @@ fn run_iocp_thread(
     }
 
     // All in-flight OVERLAPPED packets have been drained; safe to close & drop buffers.
+    if pending_live_bytes > 0 {
+        live_bytes.fetch_add(pending_live_bytes, Ordering::Relaxed);
+    }
     unsafe {
         CloseHandle(iocp);
         CloseHandle(h);
@@ -674,7 +716,7 @@ fn run_iocp_thread(
     Ok(stats)
 }
 
-fn measure_phase(
+fn measure_phase<T>(
     path: &Path,
     file_size: u64,
     row: &BenchRowSpec,
@@ -682,22 +724,43 @@ fn measure_phase(
     fill: DataFill,
     measure_secs: u32,
     cancel: &Arc<AtomicBool>,
-) -> Result<IoMetric, String> {
+    mut on_tick: T,
+) -> Result<IoMetric, String>
+where
+    T: FnMut(f64, f64),
+{
     let t_count = row.threads.max(1);
     let q_total = row.queue_depth.max(t_count);
     let base_q = q_total / t_count;
     let rem_q = q_total % t_count;
+    let live_bytes = Arc::new(AtomicU64::new(0));
+    let phase_start = Instant::now();
+    let total_dur = 0.25f64 + measure_secs.max(1) as f64;
 
     let mut handles = Vec::with_capacity(t_count);
     for ti in 0..t_count {
         let q_ti = base_q + if ti < rem_q { 1 } else { 0 };
         let p = path.to_path_buf();
         let c = Arc::clone(cancel);
+        let lb = Arc::clone(&live_bytes);
         let blk = row.block_size;
         let seq = row.sequential;
         handles.push(thread::spawn(move || {
-            run_iocp_thread(p, file_size, blk, q_ti, seq, op, fill, measure_secs, ti, t_count, c)
+            run_iocp_thread(p, file_size, blk, q_ti, seq, op, fill, measure_secs, ti, t_count, c, lb)
         }));
+    }
+
+    while !handles.iter().all(|h| h.is_finished()) {
+        thread::sleep(Duration::from_millis(120));
+        let el = phase_start.elapsed().as_secs_f64();
+        let frac = (el / total_dur).clamp(0.0, 0.99);
+        let mb_s = if el > 0.30 {
+            let meas_el = (el - 0.25).max(0.05);
+            (live_bytes.load(Ordering::Relaxed) as f64 / 1_000_000.0) / meas_el
+        } else {
+            0.0
+        };
+        on_tick(frac, mb_s);
     }
 
     let mut total_bytes = 0u64;
@@ -807,6 +870,7 @@ where
                 mix: None,
             })
             .collect(),
+        active_step: None,
     };
 
     on_progress(FlashProgress {
@@ -815,9 +879,10 @@ where
         bytes_total: Some(aligned_size),
         speed_mb_s: 0.0,
         eta_seconds: None,
-        percent: Some(2),
+        percent: Some(1),
     });
-    prepare_test_file(&tmp_path, aligned_size, cfg.fill, cancel, &mut on_log)?;
+    on_partial(report.clone());
+    prepare_test_file(&tmp_path, aligned_size, cfg.fill, cancel, &mut on_progress, &mut on_log)?;
     on_partial(report.clone());
 
     let total_steps = (rows_spec.len() * ops.len() * passes as usize).max(1);
@@ -830,17 +895,19 @@ where
                 PhaseOp::Write => "WRITE",
                 PhaseOp::Mix70Read => "MIX70",
             };
+            let is_write = matches!(op, PhaseOp::Write);
             let mut best: Option<IoMetric> = None;
             for pass in 1..=passes {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Benchmark anulowany.".to_string());
                 }
-                let pct = ((done_steps as f64 / total_steps as f64) * 95.0) as u32 + 4;
+                let step_label = format!(
+                    "DiskMark {} {} (przebieg {}/{})",
+                    spec.label, op_name, pass, passes
+                );
+                let pct = 10 + ((done_steps as f64 / total_steps as f64) * 89.0) as u32;
                 on_progress(FlashProgress {
-                    phase: format!(
-                        "DiskMark {} {} (przebieg {}/{})",
-                        spec.label, op_name, pass, passes
-                    ),
+                    phase: step_label.clone(),
                     bytes_done: done_steps as u64,
                     bytes_total: Some(total_steps as u64),
                     speed_mb_s: best.map(|b| b.mb_s).unwrap_or(0.0),
@@ -856,6 +923,23 @@ where
                     cfg.fill,
                     measure_secs,
                     cancel,
+                    |frac, live_mb_s| {
+                        let smooth_steps = (done_steps as f64) + frac;
+                        let smooth_pct = 10 + ((smooth_steps / total_steps as f64) * 89.0) as u32;
+                        let rem_secs = (((total_steps as f64 - smooth_steps).max(0.0)) * (measure_secs as f64 + 0.25)) as u64;
+                        on_progress(FlashProgress {
+                            phase: step_label.clone(),
+                            bytes_done: done_steps as u64,
+                            bytes_total: Some(total_steps as u64),
+                            speed_mb_s: if live_mb_s > 0.05 { live_mb_s } else { best.map(|b| b.mb_s).unwrap_or(0.0) },
+                            eta_seconds: Some(rem_secs),
+                            percent: Some(smooth_pct.min(99)),
+                        });
+                        if live_mb_s > 0.05 {
+                            report.active_step = Some((ri, is_write, live_mb_s));
+                            on_partial(report.clone());
+                        }
+                    },
                 )?;
                 if best.map(|b| m.mb_s > b.mb_s).unwrap_or(true) {
                     best = Some(m);
@@ -867,6 +951,7 @@ where
                     PhaseOp::Write => report.rows[ri].write = best,
                     PhaseOp::Mix70Read => report.rows[ri].mix = best,
                 }
+                report.active_step = None;
                 if let Some(dn) = cfg.disk_number {
                     if let Some(t) = query_disk_temperature_c(dn) {
                         temp_peak = Some(temp_peak.map(|p| p.max(t)).unwrap_or(t));
@@ -883,6 +968,9 @@ where
             }
         }
     }
+
+    report.active_step = None;
+    on_partial(report.clone());
 
     on_progress(FlashProgress {
         phase: "DiskMark zakończony".to_string(),
