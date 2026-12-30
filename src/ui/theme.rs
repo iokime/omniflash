@@ -690,68 +690,319 @@ pub fn draw_diskmark_bars(
     font_bold: HFONT,
 ) {
     let s = |v: i32| scale_px(dpi, v);
-    let box_rc = RECT { left: s(28), top: s(289), right: s(992), bottom: s(387) };
-    draw_rounded_box(hdc, &box_rc, s(6), CLR_CARD_HDR, CLR_BORDER, 1);
-
-    // Header labels
-    let clr_read = rgb(13, 148, 136);   // Teal-600
-    let clr_write = rgb(217, 119, 6);   // Amber-600
-    draw_text_in(hdc, &RECT { left: s(38), top: s(292), right: s(156), bottom: s(307) }, if is_pl { "TEST" } else { "TEST" }, font_badge, CLR_TEXT_MUTED, DT_LEFT);
-    draw_text_in(hdc, &RECT { left: s(160), top: s(292), right: s(560), bottom: s(307) }, if is_pl { "ODCZYT (READ MB/s)" } else { "READ (MB/s)" }, font_badge, clr_read, DT_LEFT);
-    draw_text_in(hdc, &RECT { left: s(576), top: s(292), right: s(980), bottom: s(307) }, if is_pl { "ZAPIS (WRITE MB/s)" } else { "WRITE (MB/s)" }, font_badge, clr_write, DT_LEFT);
-
-    let Some(rep) = report else {
-        draw_text_in(
-            hdc,
-            &RECT { left: s(38), top: s(316), right: s(980), bottom: s(376) },
-            if is_pl {
-                "Wybierz wolumin i parametry powyżej, następnie kliknij „▶ Start Benchmark”."
-            } else {
-                "Choose a volume and parameters above, then click '▶ Start Benchmark'."
-            },
-            font_sub,
-            CLR_TEXT_MUTED,
-            DT_CENTER,
-        );
-        return;
+    let panel_rc = RECT {
+        left: s(28),
+        top: s(284),
+        right: s(992),
+        bottom: s(452),
     };
+    let bg_dark = rgb(15, 23, 42); // #0F172A
+    let brd_dark = rgb(51, 65, 85); // #334155
+    draw_rounded_box(hdc, &panel_rc, s(8), bg_dark, brd_dark, 1);
 
-    // Scale SEQ rows against max SEQ and RND rows against max RND so 4K bars stay legible!
-    let mut max_seq = 100.0f64;
-    let mut max_rnd = 20.0f64;
-    for r in &rep.rows {
-        let m = r.read.map(|x| x.mb_s).unwrap_or(0.0).max(r.write.map(|x| x.mb_s).unwrap_or(0.0));
-        if r.label.starts_with("SEQ") {
-            if m > max_seq { max_seq = m; }
-        } else if m > max_rnd {
-            max_rnd = m;
+    let plot_left = 150i32;
+    let plot_right = 978i32;
+    let plot_w = (plot_right - plot_left) as f64;
+    let plot_top = 311i32;
+    let plot_bottom = 435i32;
+
+    // Determine peak measured throughput & axis maximum (auto-expand for PCIe Gen5)
+    let mut peak_mb = 0.0f64;
+    let mut any_max = 0.0f64;
+    if let Some(rep) = report {
+        for r in &rep.rows {
+            let rv = r.read.map(|x| x.mb_s).unwrap_or(0.0);
+            let wv = r.write.map(|x| x.mb_s).unwrap_or(0.0);
+            if r.label.starts_with("SEQ") {
+                peak_mb = peak_mb.max(rv).max(wv);
+            }
+            any_max = any_max.max(rv).max(wv);
         }
     }
+    let gen5 = any_max > 7600.0;
+    let axis_max = if gen5 { 15000.0f64 } else { 8000.0f64 };
+    let map_x = |mb_s: f64| -> i32 {
+        let norm = (mb_s / axis_max).clamp(0.0, 1.0);
+        plot_left + (norm.powf(0.45) * plot_w).round() as i32
+    };
 
-    let draw_bar = |x: i32, y: i32, w: i32, val: Option<crate::core::diskmark::IoMetric>, max_v: f64, color: COLORREF| {
-        let trk = RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 15) };
-        draw_rounded_box(hdc, &trk, s(4), rgb(226, 232, 240), rgb(203, 213, 225), 1);
-        if let Some(m) = val {
-            let frac = (m.mb_s / max_v.max(1.0)).clamp(0.03, 1.0);
-            let fw = ((trk.right - trk.left - 2) as f64 * frac) as i32;
-            let frc = RECT { left: trk.left + 1, top: trk.top + 1, right: (trk.left + 1 + fw).min(trk.right - 1), bottom: trk.bottom - 1 };
-            draw_rounded_box(hdc, &frc, s(4), color, color, 1);
-            let lbl = format!("{:.1} MB/s  ({:.0} IOPS)", m.mb_s, m.iops);
-            if frac >= 0.45 {
-                draw_text_in(hdc, &RECT { left: trk.left + s(6), top: trk.top, right: trk.right - s(6), bottom: trk.bottom }, &lbl, font_badge, CLR_WHITE, DT_LEFT);
-            } else {
-                draw_text_in(hdc, &RECT { left: (frc.right + s(6)).min(trk.right - s(8)), top: trk.top, right: trk.right - s(4), bottom: trk.bottom }, &lbl, font_badge, CLR_TEXT, DT_LEFT | 0x8000 /* DT_END_ELLIPSIS */);
-            }
-        } else {
-            draw_text_in(hdc, &trk, "—", font_sub, CLR_TEXT_MUTED, DT_CENTER);
+    // Speed reference markers (max throughput of HDD, SATA SSD, NVMe PCIe 3.0, NVMe PCIe 4.0/5.0)
+    struct RefMarker<'a> {
+        mb_s: f64,
+        label: &'a str,
+        line_clr: COLORREF,
+        pill_bg: COLORREF,
+        pill_w: i32,
+    }
+    let markers: [RefMarker<'_>; 4] = if gen5 {
+        [
+            RefMarker { mb_s: 200.0, label: "HDD 200 MB/s", line_clr: rgb(251, 146, 60), pill_bg: rgb(43, 27, 23), pill_w: 96 },
+            RefMarker { mb_s: 560.0, label: "SSD 560 MB/s", line_clr: rgb(56, 189, 248), pill_bg: rgb(17, 36, 58), pill_w: 96 },
+            RefMarker { mb_s: 3500.0, label: "NVMe 3.0 · 3500", line_clr: rgb(167, 139, 250), pill_bg: rgb(31, 25, 58), pill_w: 114 },
+            RefMarker { mb_s: 14500.0, label: "NVMe 5.0 · 14500", line_clr: rgb(52, 211, 153), pill_bg: rgb(16, 43, 38), pill_w: 118 },
+        ]
+    } else {
+        [
+            RefMarker { mb_s: 200.0, label: "HDD 200 MB/s", line_clr: rgb(251, 146, 60), pill_bg: rgb(43, 27, 23), pill_w: 96 },
+            RefMarker { mb_s: 560.0, label: "SSD 560 MB/s", line_clr: rgb(56, 189, 248), pill_bg: rgb(17, 36, 58), pill_w: 96 },
+            RefMarker { mb_s: 3500.0, label: "NVMe 3.0 · 3500", line_clr: rgb(167, 139, 250), pill_bg: rgb(31, 25, 58), pill_w: 114 },
+            RefMarker { mb_s: 7400.0, label: "NVMe 4.0 · 7400", line_clr: rgb(52, 211, 153), pill_bg: rgb(16, 43, 38), pill_w: 114 },
+        ]
+    };
+    let xs: [i32; 4] = [
+        map_x(markers[0].mb_s),
+        map_x(markers[1].mb_s),
+        map_x(markers[2].mb_s),
+        map_x(markers[3].mb_s),
+    ];
+
+    // Subtle stepped background speed zones
+    fill_rect_color(hdc, &RECT { left: s(plot_left), top: s(plot_top), right: s(xs[0]), bottom: s(plot_bottom) }, rgb(18, 27, 46));
+    fill_rect_color(hdc, &RECT { left: s(xs[0]), top: s(plot_top), right: s(xs[1]), bottom: s(plot_bottom) }, rgb(21, 31, 53));
+    fill_rect_color(hdc, &RECT { left: s(xs[1]), top: s(plot_top), right: s(xs[2]), bottom: s(plot_bottom) }, rgb(24, 35, 60));
+    fill_rect_color(hdc, &RECT { left: s(xs[2]), top: s(plot_top), right: s(plot_right), bottom: s(plot_bottom) }, rgb(27, 40, 67));
+
+    // Left-edge 0 MB/s axis rule & bottom baseline
+    let axis_clr = rgb(71, 85, 105);
+    fill_rect_color(hdc, &RECT { left: s(plot_left), top: s(plot_top), right: s(plot_left) + s(1).max(1), bottom: s(plot_bottom) }, axis_clr);
+    fill_rect_color(hdc, &RECT { left: s(plot_left), top: s(plot_bottom), right: s(plot_right), bottom: s(plot_bottom) + s(1).max(1) }, axis_clr);
+
+    // Legend (top-left)
+    let clr_read = rgb(6, 182, 212);
+    let clr_read_hi = rgb(103, 232, 249);
+    let clr_read_txt = rgb(165, 243, 252);
+    let clr_write = rgb(245, 158, 11);
+    let clr_write_hi = rgb(252, 211, 77);
+    let clr_write_txt = rgb(253, 230, 138);
+
+    fill_rect_color(hdc, &RECT { left: s(38), top: s(292), right: s(47), bottom: s(301) }, clr_read);
+    draw_text_in(hdc, &RECT { left: s(51), top: s(288), right: s(102), bottom: s(306) }, if is_pl { "ODCZYT" } else { "READ" }, font_badge, clr_read_hi, DT_LEFT);
+    fill_rect_color(hdc, &RECT { left: s(96), top: s(292), right: s(105), bottom: s(301) }, clr_write);
+    draw_text_in(hdc, &RECT { left: s(109), top: s(288), right: s(148), bottom: s(306) }, if is_pl { "ZAPIS" } else { "WRITE" }, font_badge, clr_write_hi, DT_LEFT);
+
+    // Helper for crisp HiDPI dashed vertical lines (avoids Win32 1px-only PS_DASH limitation)
+    let draw_dashed_vline = |x_log: i32, y_start: i32, y_end: i32, clr: COLORREF| {
+        let px_x = s(x_log);
+        let px_w = s(1).max(1);
+        let dash_h = s(4).max(2);
+        let step = s(7).max(4);
+        let mut py = s(y_start);
+        let py_end = s(y_end);
+        while py < py_end {
+            let bot = (py + dash_h).min(py_end);
+            fill_rect_color(hdc, &RECT { left: px_x, top: py, right: px_x + px_w, bottom: bot }, clr);
+            py += step;
         }
     };
 
-    for (i, row) in rep.rows.iter().take(4).enumerate() {
-        let y = 309 + (i as i32) * 19;
-        let max_v = if row.label.starts_with("SEQ") { max_seq } else { max_rnd };
-        draw_text_in(hdc, &RECT { left: s(38), top: s(y), right: s(156), bottom: s(y + 15) }, &row.label, font_bold, CLR_TEXT, DT_LEFT);
-        draw_bar(160, y, 404, row.read, max_v, clr_read);
-        draw_bar(576, y, 404, row.write, max_v, clr_write);
+    // Compute non-overlapping top badge rectangles with guaranteed >=8px gap
+    let mut pills: [(i32, i32); 4] = [(0, 0); 4];
+    for i in 0..4 {
+        let w = markers[i].pill_w;
+        let ideal_l = if i == 0 {
+            xs[0] - w + 20 // nudge HDD slightly left so SSD stays nicely centered
+        } else if i == 3 {
+            (xs[3] - w / 2).min(986 - w)
+        } else {
+            xs[i] - w / 2
+        };
+        let min_l = if i == 0 { 152 } else { pills[i - 1].1 + 10 };
+        let l = ideal_l.max(min_l).min(986 - w);
+        pills[i] = (l, l + w);
+    }
+
+    // Draw background reference lines first (bars will layer clearly with lines visible on top after)
+    for i in 0..4 {
+        let (pl, pr) = pills[i];
+        let m = &markers[i];
+        let prc = RECT { left: s(pl), top: s(288), right: s(pr), bottom: s(305) };
+        draw_rounded_box(hdc, &prc, s(4), m.pill_bg, m.line_clr, 1);
+        draw_text_in(hdc, &prc, m.label, font_badge, m.line_clr, DT_CENTER);
+
+        // Connector from badge down to exact vertical dashed marker line
+        let cx = ((pl + pr) / 2).clamp(pl + 4, pr - 4);
+        if xs[i] < pl || xs[i] > pr {
+            let lx = cx.min(xs[i]);
+            let rx = cx.max(xs[i]);
+            fill_rect_color(hdc, &RECT { left: s(cx), top: s(305), right: s(cx) + s(1).max(1), bottom: s(308) }, m.line_clr);
+            fill_rect_color(hdc, &RECT { left: s(lx), top: s(308), right: s(rx) + s(1).max(1), bottom: s(308) + s(1).max(1) }, m.line_clr);
+        } else {
+            fill_rect_color(hdc, &RECT { left: s(xs[i]), top: s(305), right: s(xs[i]) + s(1).max(1), bottom: s(310) }, m.line_clr);
+        }
+        draw_dashed_vline(xs[i], plot_top, plot_bottom, darken(m.line_clr, 0.58));
+    }
+
+    // Draw test rows & paired READ / WRITE bars
+    let format_val = |m: crate::core::diskmark::IoMetric| -> String {
+        if m.iops >= 10_000.0 {
+            format!("{:.1} MB/s ({:.0}k IOPS)", m.mb_s, m.iops / 1000.0)
+        } else {
+            format!("{:.1} MB/s ({:.0} IOPS)", m.mb_s, m.iops)
+        }
+    };
+
+    let draw_single_bar = |y: i32, h: i32, metric: Option<crate::core::diskmark::IoMetric>, clr: COLORREF, hi: COLORREF, txt_out_clr: COLORREF, txt_in_clr: COLORREF| {
+        if let Some(m) = metric {
+            let bar_r = map_x(m.mb_s).max(plot_left + 4);
+            let brc = RECT {
+                left: s(plot_left) + s(1).max(1),
+                top: s(y),
+                right: s(bar_r).min(s(plot_right)),
+                bottom: s(y + h),
+            };
+            draw_rounded_box(hdc, &brc, s(3), clr, clr, 1);
+            if brc.right - brc.left > s(8) {
+                fill_rect_color(
+                    hdc,
+                    &RECT { left: brc.left + s(2), top: brc.top + 1, right: brc.right - s(2), bottom: (brc.top + 1 + s(2).max(1)).min(brc.bottom - 1) },
+                    hi,
+                );
+            }
+            let lbl = format_val(m);
+            if bar_r < plot_right - 150 {
+                draw_text_in(
+                    hdc,
+                    &RECT { left: brc.right + s(6), top: s(y - 1), right: s(plot_right) - s(2), bottom: s(y + h + 1) },
+                    &lbl,
+                    font_badge,
+                    txt_out_clr,
+                    DT_LEFT | 0x8000,
+                );
+            } else {
+                draw_text_in(
+                    hdc,
+                    &RECT { left: s(plot_left + 6), top: s(y - 1), right: brc.right - s(6), bottom: s(y + h + 1) },
+                    &lbl,
+                    font_badge,
+                    txt_in_clr,
+                    DT_RIGHT,
+                );
+            }
+        }
+    };
+
+    if let Some(rep) = report {
+        let count = rep.rows.len().clamp(1, 4);
+        let (row_step, bar_h, gap) = if count <= 2 { (58i32, 21i32, 3i32) } else { (31i32, 13i32, 2i32) };
+        let start_y = if count <= 2 { 318i32 } else { 313i32 };
+
+        for (i, row) in rep.rows.iter().take(4).enumerate() {
+            let ry = start_y + (i as i32) * row_step;
+            // Subtle row divider
+            if i > 0 {
+                fill_rect_color(
+                    hdc,
+                    &RECT { left: s(38), top: s(ry - 2), right: s(plot_right), bottom: s(ry - 2) + 1 },
+                    rgb(30, 41, 59),
+                );
+            }
+            let row_center_h = bar_h * 2 + gap;
+            draw_text_in(
+                hdc,
+                &RECT { left: s(38), top: s(ry), right: s(144), bottom: s(ry + row_center_h) },
+                &row.label,
+                font_bold,
+                rgb(226, 232, 240),
+                DT_LEFT | 0x8000,
+            );
+            draw_single_bar(ry, bar_h, row.read, clr_read, clr_read_hi, clr_read_txt, CLR_WHITE);
+            draw_single_bar(ry + bar_h + gap, bar_h, row.write, clr_write, clr_write_hi, clr_write_txt, rgb(15, 23, 42));
+        }
+
+        // Overlay faint dashed reference ticks across the bars so exact HDD/SSD/NVMe thresholds stay visible
+        for i in 0..4 {
+            draw_dashed_vline(xs[i], plot_top, plot_bottom, markers[i].line_clr);
+        }
+    } else {
+        // Empty state still displays full labeled tracks & HDD/SSD/NVMe reference grid
+        let defaults = ["SEQ1M Q8T1", "SEQ1M Q1T1", "RND4K Q32T16", "RND4K Q1T1"];
+        for (i, name) in defaults.iter().enumerate() {
+            let ry = 313 + (i as i32) * 31;
+            if i > 0 {
+                fill_rect_color(
+                    hdc,
+                    &RECT { left: s(38), top: s(ry - 2), right: s(plot_right), bottom: s(ry - 2) + 1 },
+                    rgb(30, 41, 59),
+                );
+            }
+            draw_text_in(
+                hdc,
+                &RECT { left: s(38), top: s(ry), right: s(144), bottom: s(ry + 28) },
+                name,
+                font_bold,
+                rgb(100, 116, 139),
+                DT_LEFT,
+            );
+        }
+        draw_rounded_box(
+            hdc,
+            &RECT { left: s(350), top: s(357), right: s(778), bottom: s(389) },
+            s(6),
+            rgb(15, 23, 42),
+            rgb(51, 65, 85),
+            1,
+        );
+        draw_text_in(
+            hdc,
+            &RECT { left: s(356), top: s(358), right: s(772), bottom: s(388) },
+            if is_pl {
+                "Uruchom „▶ Start Benchmark”, aby porównać dysk z progami HDD / SSD / NVMe"
+            } else {
+                "Run '▶ Start Benchmark' to compare against HDD / SSD / NVMe ceilings"
+            },
+            font_sub,
+            rgb(203, 213, 225),
+            DT_CENTER,
+        );
+    }
+
+    // Footer bar: scale info left + disk tier classification right
+    draw_text_in(
+        hdc,
+        &RECT { left: s(38), top: s(436), right: s(310), bottom: s(450) },
+        if is_pl {
+            "0 MB/s  ·  Skala nieliniowa (x^0.45)"
+        } else {
+            "0 MB/s  ·  Non-linear scale (x^0.45)"
+        },
+        font_sub,
+        rgb(148, 163, 184),
+        DT_LEFT,
+    );
+    if peak_mb > 0.1 {
+        let tier = if peak_mb < 240.0 {
+            "HDD / USB"
+        } else if peak_mb < 700.0 {
+            "SATA SSD"
+        } else if peak_mb < 2200.0 {
+            "USB 3.2 / NVMe"
+        } else if peak_mb < 4000.0 {
+            "NVMe PCIe 3.0"
+        } else if peak_mb < 7800.0 {
+            "NVMe PCIe 4.0"
+        } else {
+            "NVMe PCIe 5.0"
+        };
+        let x_hdd = peak_mb / 200.0;
+        let x_ssd = peak_mb / 560.0;
+        let summary = if is_pl {
+            format!(
+                "Szczyt SEQ: {:.1} MB/s  ·  {:.1}× HDD  ·  {:.1}× SATA SSD  ·  Klasa: {}",
+                peak_mb, x_hdd, x_ssd, tier
+            )
+        } else {
+            format!(
+                "Peak SEQ: {:.1} MB/s  ·  {:.1}× HDD  ·  {:.1}× SATA SSD  ·  Tier: {}",
+                peak_mb, x_hdd, x_ssd, tier
+            )
+        };
+        draw_text_in(
+            hdc,
+            &RECT { left: s(320), top: s(436), right: s(plot_right), bottom: s(450) },
+            &summary,
+            font_badge,
+            rgb(226, 232, 240),
+            DT_RIGHT,
+        );
     }
 }

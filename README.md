@@ -2,11 +2,11 @@
 
 Program przenośny dla Windows 10/11 (x64) łączący **balenaEtcher**, **Ventoy (`v1.1.19`)** i **Rufus** w jednym pliku wykonywalnym (`omniflash.exe`, ~19.8 MiB, bez instalacji, bez `.NET`, bez Electrona/WebView2).
 
-[![Release](https://img.shields.io/badge/Release-v1.3.0-059669?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.3.1-059669?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0284C7?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
 [![License](https://img.shields.io/badge/License-GPL--3.0-4F46E5?style=flat-square)](LICENSE)
 
-**[Pobierz omniflash.exe v1.3.0](https://github.com/iokime/omniflash/releases/latest/download/omniflash.exe)** · **[Wydania](https://github.com/iokime/omniflash/releases/latest)** · **[Funkcje](#funkcje)** · **[Zrzuty ekranu](#zrzuty-ekranu)** · **[CLI](#cli)**
+**[Pobierz omniflash.exe v1.3.1](https://github.com/iokime/omniflash/releases/latest/download/omniflash.exe)** · **[Wydania](https://github.com/iokime/omniflash/releases/latest)** · **[Funkcje](#funkcje)** · **[Zrzuty ekranu](#zrzuty-ekranu)** · **[CLI](#cli)**
 
 ---
 
@@ -37,7 +37,7 @@ Interfejs jest podzielony na 6 zakładek prowadzących krok po kroku (`PL | EN` 
    - Pobieranie lokalnie lub prosto na USB Ventoy z automatycznym ładowaniem do zakładek 1, 3 i 6 oraz ochroną przed stronami HTML zamiast pliku ISO.
 6. **Diagnostyka** (3 podwidoki w jednej zakładce)
    - **S.M.A.R.T. i Info o Dysku** (klasa CrystalDiskInfo): odczyt NVMe Identify + Log `02h`, ATA SMART (`SMART_RCV_DRIVE_DATA` / `PredictFailure`), temperatura, zdrowie `%`, TBW, suma odczytów, czas pracy, włączenia, błędy nośnika, czujniki i tabela wszystkich atrybutów.
-   - **Benchmark Prędkości (I/O)** (klasa CrystalDiskMark 8): prawdziwe asynchroniczne Overlapped Direct I/O (`FILE_FLAG_NO_BUFFERING` + Windows IOCP), profile `Default`, `NVMe Peak`, `Real World` oraz `Custom (Blok/Q/T)`, rozmiar pliku `64 MiB–8 GiB`, cykle `1–9`, czas `1–10 s`, dane `Losowe / Zero`, tryb `R+W / Mix 70/30 / Read / Write`, wyniki `MB/s`, `MiB/s`, `IOPS`, `Avg µs`, `P99 µs`, wykres słupkowy na żywo i temperatura dysku przed/po teście.
+   - **Benchmark Prędkości (I/O)** (klasa CrystalDiskMark 8): prawdziwe asynchroniczne Overlapped Direct I/O (`FILE_FLAG_NO_BUFFERING` + Windows IOCP), profile `Default`, `NVMe Peak`, `Real World` oraz `Custom (Blok/Q/T)`, rozmiar pliku `64 MiB–8 GiB`, cykle `1–9`, czas `1–10 s`, dane `Losowe / Zero`, tryb `R+W / Mix 70/30 / Read / Write`, wyniki `MB/s`, `MiB/s`, `IOPS`, `Avg µs`, `P99 µs`, wykres porównawczy na osi nieliniowej z zaznaczonymi maksimami **HDD (200 MB/s)**, **SATA SSD (560 MB/s)**, **NVMe 3.0 (3500 MB/s)** i **NVMe 4.0/5.0 (7400/14500 MB/s)** oraz temperaturą dysku przed/po teście.
    - **Sumy Hash i Test Nośnika**: kalkulator `MD5`, `SHA-1`, `SHA-256`, `SHA-512` z porównywaniem na żywo, skan odczytu, test błędów/podróbek USB i przywracanie pełnej pojemności.
 
 **Bezpieczeństwo:** program blokuje zapis na dyski systemowe (`%SystemDrive%`, `%SystemRoot%`, `C:` oraz dysk z którego go uruchomiono). Wszystkie operacje destrukcyjne wymagają potwierdzenia z nazwą i pojemnością nośnika.

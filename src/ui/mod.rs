@@ -1494,7 +1494,7 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     unsafe { SendMessageW(mt, CB_SETCURSEL, 0, 0) };
     dadd(&mut diag_sub_controls, 1, mt);
     dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "▶ Start Benchmark", "▶ Start Benchmark"), BS_OWNERDRAW | WS_TABSTOP, 0, 736, 253, 256, 29, ID_MARK_BTN_START, font_bold, dpi));
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 28, 393, 964, 105, ID_MARK_EDIT_OUT, font_mono, dpi));
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 28, 455, 964, 48, ID_MARK_EDIT_OUT, font_mono, dpi));
 
     // Sub-tab 2: File Hash & USB Surface Tools (existing ID_TOOL_* preserved)
     dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 224, 608, 25, ID_TOOL_FILE, font_ui, dpi));
@@ -2797,7 +2797,7 @@ fn poll_worker_messages() {
                     set_text(dlg(state.hwnd, ID_MARK_EDIT_OUT), &rep.format_table_text(state.lang.is_pl()));
                     state.mark_report = Some(rep);
                     if state.active_tab == 5 && state.diag_subtab == 1 {
-                        let brc = RECT { left: s(state.dpi, 26), top: s(state.dpi, 286), right: s(state.dpi, 996), bottom: s(state.dpi, 390) };
+                        let brc = RECT { left: s(state.dpi, 26), top: s(state.dpi, 282), right: s(state.dpi, 996), bottom: s(state.dpi, 454) };
                         unsafe { InvalidateRect(state.hwnd, &brc, 0) };
                     }
                 }
