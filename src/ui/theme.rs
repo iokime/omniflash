@@ -31,6 +31,15 @@ pub const CLR_DISABLED_BG: COLORREF = rgb(226, 232, 240);
 pub const CLR_DISABLED_TXT: COLORREF = rgb(148, 163, 184);
 pub const CLR_BADGE_USB: COLORREF = rgb(30, 41, 59);     // #1E293B
 
+// Active Operations dark console dock palette
+pub const CLR_DOCK_ZONE: COLORREF = rgb(15, 23, 42);     // #0F172A
+pub const CLR_DOCK_BG: COLORREF = rgb(24, 33, 52);       // #182134
+pub const CLR_DOCK_HDR: COLORREF = rgb(30, 41, 59);      // #1E293B
+pub const CLR_DOCK_BORDER: COLORREF = rgb(51, 65, 85);   // #334155
+pub const CLR_DOCK_METRICS: COLORREF = rgb(56, 189, 248);// #38BDF8
+pub const CLR_TERM_BG: COLORREF = rgb(11, 17, 32);       // #0B1120
+pub const CLR_TERM_TEXT: COLORREF = rgb(203, 213, 225);  // #CBD5E1
+
 // Per-tab accent palette
 pub const TAB_ACCENTS: [COLORREF; 6] = [
     rgb(2, 132, 199),   // 0: Etcher   (Cyan-600)
@@ -45,6 +54,13 @@ pub fn darken(c: COLORREF, factor: f32) -> COLORREF {
     let r = (((c & 0xFF) as f32) * factor).clamp(0.0, 255.0) as u8;
     let g = ((((c >> 8) & 0xFF) as f32) * factor).clamp(0.0, 255.0) as u8;
     let b = ((((c >> 16) & 0xFF) as f32) * factor).clamp(0.0, 255.0) as u8;
+    rgb(r, g, b)
+}
+
+pub fn lighten(c: COLORREF, amount: u8) -> COLORREF {
+    let r = (c & 0xFF).saturating_add(amount as u32).min(255) as u8;
+    let g = ((c >> 8) & 0xFF).saturating_add(amount as u32).min(255) as u8;
+    let b = ((c >> 16) & 0xFF).saturating_add(amount as u32).min(255) as u8;
     rgb(r, g, b)
 }
 
@@ -212,8 +228,9 @@ pub fn draw_progress_bar(
     font: HFONT,
 ) {
     let rad = scale_px(dpi, 8);
-    draw_rounded_box(hdc, rc, rad, CLR_TRACK, CLR_BORDER, 1);
+    draw_rounded_box(hdc, rc, rad, CLR_TERM_BG, CLR_DOCK_BORDER, 1);
     let inner_w = (rc.right - rc.left - 2).max(1);
+    let hi_h = scale_px(dpi, 2).max(1);
 
     match state {
         ProgressVisual::Idle => {}
@@ -228,9 +245,17 @@ pub fn draw_progress_bar(
                     bottom: rc.bottom - 1,
                 };
                 draw_rounded_box(hdc, &frc, rad, accent, accent, 1);
+                if frc.right - frc.left > scale_px(dpi, 12) {
+                    let hi_rc = RECT {
+                        left: frc.left + scale_px(dpi, 3),
+                        top: frc.top + 1,
+                        right: frc.right - scale_px(dpi, 3),
+                        bottom: (frc.top + 1 + hi_h).min(frc.bottom - 1),
+                    };
+                    fill_rect_color(hdc, &hi_rc, lighten(accent, 32));
+                }
             }
-            let text_color = if p >= 52 { CLR_WHITE } else { CLR_TEXT };
-            draw_text_in(hdc, rc, &format!("{}%", p), font, text_color, DT_CENTER);
+            draw_text_in(hdc, rc, &format!("{}%", p), font, CLR_WHITE, DT_CENTER);
         }
         ProgressVisual::Indeterminate(phase) => {
             let seg_w = (inner_w / 4).max(scale_px(dpi, 60));
@@ -246,6 +271,15 @@ pub fn draw_progress_bar(
                     bottom: rc.bottom - 1,
                 };
                 draw_rounded_box(hdc, &frc, rad, accent, accent, 1);
+                if r - l > scale_px(dpi, 12) {
+                    let hi_rc = RECT {
+                        left: frc.left + scale_px(dpi, 3),
+                        top: frc.top + 1,
+                        right: frc.right - scale_px(dpi, 3),
+                        bottom: (frc.top + 1 + hi_h).min(frc.bottom - 1),
+                    };
+                    fill_rect_color(hdc, &hi_rc, lighten(accent, 32));
+                }
             }
         }
         ProgressVisual::Success => {
@@ -269,6 +303,162 @@ pub fn draw_progress_bar(
             draw_text_in(hdc, rc, "!", font, CLR_WHITE, DT_CENTER);
         }
     }
+}
+
+pub fn draw_operations_dock(
+    hdc: HDC,
+    dpi: u32,
+    client_w: i32,
+    client_h: i32,
+    accent: COLORREF,
+    busy: bool,
+    state: ProgressVisual,
+    is_pl: bool,
+    font_badge: HFONT,
+    font_title: HFONT,
+) {
+    let s = |v: i32| scale_px(dpi, v);
+
+    let (sep_color, border_color, border_w, pill_bg, pill_fg, pill_text) = if busy {
+        let active_clr = lighten(accent, 28);
+        (
+            active_clr,
+            active_clr,
+            2,
+            accent,
+            CLR_WHITE,
+            if is_pl { "▶ W TOKU" } else { "▶ RUNNING" },
+        )
+    } else {
+        match state {
+            ProgressVisual::Success => (
+                CLR_SUCCESS,
+                CLR_SUCCESS,
+                1,
+                CLR_SUCCESS,
+                CLR_WHITE,
+                if is_pl { "✓ UKOŃCZONO" } else { "✓ COMPLETED" },
+            ),
+            ProgressVisual::Error => (
+                CLR_ERROR,
+                CLR_ERROR,
+                1,
+                CLR_ERROR,
+                CLR_WHITE,
+                if is_pl { "✗ BŁĄD" } else { "✗ ERROR" },
+            ),
+            _ => (
+                rgb(71, 85, 105),
+                CLR_DOCK_BORDER,
+                1,
+                rgb(51, 65, 85),
+                rgb(203, 213, 225),
+                if is_pl { "● BEZCZYNNE" } else { "● IDLE" },
+            ),
+        }
+    };
+
+    // Full-width dark lower zone clearly separated from light canvas above
+    let zone_rc = RECT {
+        left: 0,
+        top: s(524),
+        right: client_w,
+        bottom: client_h,
+    };
+    fill_rect_color(hdc, &zone_rc, CLR_DOCK_ZONE);
+
+    // State-reactive 3px structural separator bar
+    let sep_rc = RECT {
+        left: 0,
+        top: s(524),
+        right: client_w,
+        bottom: s(527),
+    };
+    fill_rect_color(hdc, &sep_rc, sep_color);
+
+    // Operations console card
+    let card_rc = RECT {
+        left: s(14),
+        top: s(534),
+        right: s(1006),
+        bottom: s(728),
+    };
+    draw_rounded_box(hdc, &card_rc, s(8), CLR_DOCK_BG, border_color, border_w);
+
+    // Console header strip inset inside card
+    let inset = border_w.max(1);
+    let hdr_top = card_rc.top + inset;
+    let hdr_bottom = s(570);
+    let hdr_rc = RECT {
+        left: card_rc.left + inset,
+        top: hdr_top,
+        right: card_rc.right - inset,
+        bottom: hdr_bottom,
+    };
+    unsafe {
+        let br = CreateSolidBrush(CLR_DOCK_HDR);
+        let pen = CreatePen(PS_SOLID, 1, CLR_DOCK_HDR);
+        let ob = SelectObject(hdc, br);
+        let op = SelectObject(hdc, pen);
+        RoundRect(hdc, hdr_rc.left, hdr_rc.top, hdr_rc.right, hdr_rc.bottom + s(4), s(6), s(6));
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(br);
+        DeleteObject(pen);
+    }
+    let sq_rc = RECT {
+        left: hdr_rc.left,
+        top: hdr_rc.bottom - s(6),
+        right: hdr_rc.right,
+        bottom: hdr_rc.bottom,
+    };
+    fill_rect_color(hdc, &sq_rc, CLR_DOCK_HDR);
+    let hdr_div = RECT {
+        left: hdr_rc.left,
+        top: hdr_bottom,
+        right: hdr_rc.right,
+        bottom: hdr_bottom + 1,
+    };
+    fill_rect_color(hdc, &hdr_div, CLR_DOCK_BORDER);
+
+    // State pill badge
+    let pill_rc = RECT {
+        left: s(26),
+        top: s(542),
+        right: s(138),
+        bottom: s(562),
+    };
+    draw_rounded_box(hdc, &pill_rc, s(6), pill_bg, pill_bg, 1);
+    draw_text_in(hdc, &pill_rc, pill_text, font_badge, pill_fg, DT_CENTER);
+
+    // Section title
+    let title_rc = RECT {
+        left: s(148),
+        top: s(538),
+        right: s(560),
+        bottom: s(566),
+    };
+    draw_text_in(
+        hdc,
+        &title_rc,
+        if is_pl {
+            "AKTYWNE OPERACJE"
+        } else {
+            "ACTIVE OPERATIONS"
+        },
+        font_title,
+        CLR_WHITE,
+        DT_LEFT,
+    );
+
+    // Recessed terminal log frame (ID_EDIT_LOG sits cleanly inside without 3D edge)
+    let term_rc = RECT {
+        left: s(26),
+        top: s(628),
+        right: s(994),
+        bottom: s(718),
+    };
+    draw_rounded_box(hdc, &term_rc, s(6), CLR_TERM_BG, CLR_DOCK_BORDER, 1);
 }
 
 pub fn draw_owner_button(

@@ -2,11 +2,11 @@
 
 Program przenośny dla Windows 10/11 (x64) łączący **balenaEtcher**, **Ventoy (`v1.1.19`)** i **Rufus** w jednym pliku wykonywalnym (`omniflash.exe`, ~19.8 MiB, bez instalacji, bez `.NET`, bez Electrona/WebView2).
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-059669?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-059669?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0284C7?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
 [![License](https://img.shields.io/badge/License-GPL--3.0-4F46E5?style=flat-square)](LICENSE)
 
-**[Pobierz omniflash.exe v1.1.0](https://github.com/iokime/omniflash/releases/latest/download/omniflash.exe)** · **[Wydania](https://github.com/iokime/omniflash/releases/latest)** · **[Funkcje](#funkcje)** · **[Zrzuty ekranu](#zrzuty-ekranu)** · **[CLI](#cli)**
+**[Pobierz omniflash.exe v1.2.0](https://github.com/iokime/omniflash/releases/latest/download/omniflash.exe)** · **[Wydania](https://github.com/iokime/omniflash/releases/latest)** · **[Funkcje](#funkcje)** · **[Zrzuty ekranu](#zrzuty-ekranu)** · **[CLI](#cli)**
 
 ---
 

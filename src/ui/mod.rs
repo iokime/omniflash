@@ -13,8 +13,9 @@ use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
-    UpdateWindow, DT_CENTER, DT_LEFT, HBRUSH, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DeleteDC, DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, HBRUSH, HFONT, OPAQUE, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -35,7 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, HMENU, IDC_ARROW, IDYES, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
     LB_SETCURSEL, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_PAINT, WM_SETFONT, WM_TIMER,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_PAINT,
+    WM_SETFONT, WM_TIMER,
     WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW,
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -44,6 +46,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 extern "system" {
     fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
     fn IsWindowEnabled(hwnd: HWND) -> i32;
+}
+
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(hwnd: HWND, psz_sub_app_name: *const u16, psz_sub_id_list: *const u16) -> i32;
 }
 
 use crate::core::disks::{eject_disk, enumerate_disks, format_bytes, from_wide_nul, to_wide, DiskInfo};
@@ -66,9 +73,10 @@ use crate::core::ventoy::{
 use crate::i18n::{t, Lang};
 use crate::payloads::{ventoy_version, APP_VERSION};
 use theme::{
-    draw_nav_tab, draw_owner_button, draw_progress_bar, draw_rounded_box, draw_step_card,
-    draw_text_in, fill_rect_color, rgb, scale_px, ProgressVisual, CLR_BADGE_USB, CLR_BORDER,
-    CLR_CANVAS, CLR_CARD_BG, CLR_HEADER_BG, CLR_HEADER_MUTED, CLR_HWBAR_BG, CLR_SUCCESS,
+    draw_nav_tab, draw_operations_dock, draw_owner_button, draw_progress_bar, draw_rounded_box,
+    draw_step_card, draw_text_in, fill_rect_color, lighten, rgb, scale_px, ProgressVisual,
+    CLR_BADGE_USB, CLR_BORDER, CLR_CANVAS, CLR_CARD_BG, CLR_DOCK_BG, CLR_DOCK_METRICS, CLR_ERROR,
+    CLR_HEADER_BG, CLR_HEADER_MUTED, CLR_HWBAR_BG, CLR_SUCCESS, CLR_TERM_BG, CLR_TERM_TEXT,
     CLR_TEXT, CLR_TEXT_MUTED, CLR_WARNING, CLR_WHITE, TAB_ACCENTS,
 };
 
@@ -94,11 +102,12 @@ const CBN_SELCHANGE: u16 = 1;
 const EN_CHANGE: u16 = 0x0300;
 
 const CLIENT_W: i32 = 1020;
-const CLIENT_H: i32 = 692;
-const PROG_X: i32 = 24;
-const PROG_Y: i32 = 560;
-const PROG_W: i32 = 972;
-const PROG_H: i32 = 18;
+const CLIENT_H: i32 = 738;
+const DOCK_ZONE_Y: i32 = 524;
+const PROG_X: i32 = 26;
+const PROG_Y: i32 = 602;
+const PROG_W: i32 = 968;
+const PROG_H: i32 = 20;
 
 // Global & Header control IDs
 const ID_COMBO_DISK: isize = 100;
@@ -256,6 +265,8 @@ struct AppState {
     font_sub: HFONT,
     hwbar_brush: HBRUSH,
     card_brush: HBRUSH,
+    dock_brush: HBRUSH,
+    term_brush: HBRUSH,
     disks: Vec<DiskInfo>,
     ventoy_images: Vec<VentoyIsoEntry>,
     ventoy_raw_json: serde_json::Value,
@@ -460,6 +471,21 @@ fn invalidate_progress(state: &AppState) {
         bottom: s(state.dpi, PROG_Y + PROG_H),
     };
     unsafe { InvalidateRect(state.hwnd, &prc, 0) };
+}
+
+fn invalidate_dock(state: &AppState) {
+    let drc = RECT {
+        left: 0,
+        top: s(state.dpi, DOCK_ZONE_Y),
+        right: s(state.dpi, CLIENT_W),
+        bottom: s(state.dpi, CLIENT_H),
+    };
+    unsafe {
+        InvalidateRect(state.hwnd, &drc, 0);
+        InvalidateRect(dlg(state.hwnd, ID_BTN_CANCEL), null(), 0);
+        InvalidateRect(state.lbl_status, null(), 1);
+        InvalidateRect(state.lbl_metrics, null(), 1);
+    }
 }
 
 fn append_log(state: &mut AppState, line: &str) {
@@ -756,7 +782,7 @@ where
     set_text(state.lbl_status, label);
     set_text(state.lbl_metrics, "");
     append_log(state, label);
-    invalidate_progress(state);
+    invalidate_dock(state);
     let tx = state.worker_tx.clone();
     let cancel = Arc::clone(&state.cancel_flag);
     thread::spawn(move || {
@@ -813,6 +839,8 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     let font_mono = make_font(9, 400, "Consolas");
     let hwbar_brush = unsafe { CreateSolidBrush(CLR_HWBAR_BG) };
     let card_brush = unsafe { CreateSolidBrush(CLR_CARD_BG) };
+    let dock_brush = unsafe { CreateSolidBrush(CLR_DOCK_BG) };
+    let term_brush = unsafe { CreateSolidBrush(CLR_TERM_BG) };
 
     // Header pills (owner-drawn)
     mk_ctrl(
@@ -873,15 +901,19 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     }
 
     // Bottom Execution Dock controls
+    mk_ctrl(hwnd, "BUTTON", t(lang, "■ Anuluj", "■ Cancel"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 740, 539, 86, 26, ID_BTN_CANCEL, font_bold, dpi);
+    mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj log", "Copy log"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 832, 539, 90, 26, ID_BTN_COPY_LOG, font_ui, dpi);
+    mk_ctrl(hwnd, "BUTTON", t(lang, "Wyczyść", "Clear"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 928, 539, 66, 26, ID_BTN_CLEAR_LOG, font_ui, dpi);
+
     let lbl_status = mk_ctrl(
         hwnd,
         "STATIC",
         t(lang, "Gotowy", "Ready"),
         WS_VISIBLE,
         0,
-        24,
-        532,
-        540,
+        26,
+        576,
+        680,
         22,
         ID_LBL_STATUS,
         font_bold,
@@ -893,32 +925,33 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         "",
         WS_VISIBLE | 0x0002, // SS_RIGHT
         0,
-        570,
-        532,
-        214,
+        714,
+        576,
+        280,
         22,
         ID_LBL_METRICS,
-        font_ui,
+        font_mono,
         dpi,
     );
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Anuluj", "Cancel"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 792, 529, 68, 25, ID_BTN_CANCEL, font_ui, dpi);
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj log", "Copy log"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 864, 529, 76, 25, ID_BTN_COPY_LOG, font_ui, dpi);
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Wyczyść", "Clear"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 944, 529, 54, 25, ID_BTN_CLEAR_LOG, font_ui, dpi);
 
     let edit_log = mk_ctrl(
         hwnd,
         "EDIT",
         "",
         WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-        WS_EX_CLIENTEDGE,
-        24,
-        584,
-        972,
-        88,
+        0,
+        30,
+        632,
+        960,
+        82,
         ID_EDIT_LOG,
         font_mono,
         dpi,
     );
+    unsafe {
+        let dark_theme = to_wide("DarkMode_Explorer");
+        SetWindowTheme(edit_log, dark_theme.as_ptr(), null());
+    }
 
     let mut tab_controls: [Vec<HWND>; 6] = Default::default();
     let add = |tc: &mut [Vec<HWND>; 6], ti: usize, h: HWND| tc[ti].push(h);
@@ -1204,6 +1237,8 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         font_sub,
         hwbar_brush,
         card_brush,
+        dock_brush,
+        term_brush,
         disks: Vec::new(),
         ventoy_images: Vec::new(),
         ventoy_raw_json: serde_json::json!({}),
@@ -1244,36 +1279,56 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
 }
 
 fn rebuild_language(hwnd: HWND) {
-    let (next_lang, is_admin, tab, logs, last_url, last_fname, last_sha) = APP.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let st = guard.as_mut().unwrap();
-        let nl = st.lang.toggle();
-        let tab = st.active_tab;
-        let adm = st.is_admin;
-        let logs = st.log_lines.clone();
-        let lu = get_text(dlg(hwnd, ID_DL_URL));
-        let lf = st.dl_suggested_filename.clone();
-        let ls = st.dl_expected_sha256.clone();
-        unsafe {
-            let mut child = windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, 5);
-            while !child.is_null() {
-                let next = windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(child, 2);
-                DestroyWindow(child);
-                child = next;
+    let (next_lang, is_admin, tab, logs, last_url, last_fname, last_sha, prev_pv, prev_status) =
+        APP.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let st = guard.as_mut().unwrap();
+            let nl = st.lang.toggle();
+            let tab = st.active_tab;
+            let adm = st.is_admin;
+            let logs = st.log_lines.clone();
+            let lu = get_text(dlg(hwnd, ID_DL_URL));
+            let lf = st.dl_suggested_filename.clone();
+            let ls = st.dl_expected_sha256.clone();
+            let pv = st.progress_visual;
+            let pst = if matches!(st.progress_visual, ProgressVisual::Idle) && !st.busy {
+                None
+            } else {
+                let txt = get_text(st.lbl_status);
+                if txt.is_empty() { None } else { Some(txt) }
+            };
+            unsafe {
+                let mut child = windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, 5);
+                while !child.is_null() {
+                    let next = windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(child, 2);
+                    DestroyWindow(child);
+                    child = next;
+                }
+                for f in [st.font_ui, st.font_bold, st.font_title, st.font_header, st.font_badge, st.font_mono, st.font_sub] {
+                    if !f.is_null() { DeleteObject(f); }
+                }
+                if !st.hwbar_brush.is_null() { DeleteObject(st.hwbar_brush); }
+                if !st.card_brush.is_null() { DeleteObject(st.card_brush); }
+                if !st.dock_brush.is_null() { DeleteObject(st.dock_brush); }
+                if !st.term_brush.is_null() { DeleteObject(st.term_brush); }
             }
-            for f in [st.font_ui, st.font_bold, st.font_title, st.font_header, st.font_badge, st.font_mono, st.font_sub] {
-                if !f.is_null() { DeleteObject(f); }
-            }
-            if !st.hwbar_brush.is_null() { DeleteObject(st.hwbar_brush); }
-            if !st.card_brush.is_null() { DeleteObject(st.card_brush); }
-        }
-        (nl, adm, tab, logs, lu, lf, ls)
-    });
+            (nl, adm, tab, logs, lu, lf, ls, pv, pst)
+        });
     build_controls(hwnd, is_admin, next_lang, tab);
     APP.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.log_lines = logs;
-            set_text(st.edit_log, &st.log_lines.join("\r\n"));
+            let joined = st.log_lines.join("\r\n");
+            set_text(st.edit_log, &joined);
+            let end = joined.encode_utf16().count() as isize;
+            unsafe {
+                SendMessageW(st.edit_log, EM_SETSEL, end as usize, end);
+                SendMessageW(st.edit_log, EM_SCROLLCARET, 0, 0);
+            }
+            st.progress_visual = prev_pv;
+            if let Some(ps) = prev_status {
+                set_text(st.lbl_status, &ps);
+            }
             if !last_url.is_empty() {
                 set_text(dlg(hwnd, ID_DL_URL), &last_url);
                 st.dl_suggested_filename = last_fname;
@@ -2122,19 +2177,29 @@ fn paint_owner_button(dis: &DRAWITEMSTRUCT) {
             return;
         }
 
-        let (bg, brd, fg) = match id {
+        let (bg, brd, fg, btn_font) = match id {
             ID_BTN_UAC => {
                 if st.is_admin {
-                    (CLR_SUCCESS, CLR_SUCCESS, CLR_WHITE)
+                    (CLR_SUCCESS, CLR_SUCCESS, CLR_WHITE, st.font_bold)
                 } else {
-                    (CLR_WARNING, CLR_WARNING, CLR_HEADER_BG)
+                    (CLR_WARNING, CLR_WARNING, CLR_HEADER_BG, st.font_bold)
                 }
             }
-            ID_BTN_LANG => (rgb(30, 41, 59), rgb(71, 85, 105), CLR_WHITE),
-            ID_ETCHER_BTN_FLASH_URL => (CLR_CARD_BG, accent, accent),
-            _ => (accent, accent, CLR_WHITE),
+            ID_BTN_LANG => (rgb(30, 41, 59), rgb(71, 85, 105), CLR_WHITE, st.font_bold),
+            ID_BTN_CANCEL => {
+                if st.busy {
+                    (CLR_ERROR, lighten(CLR_ERROR, 35), CLR_WHITE, st.font_bold)
+                } else {
+                    (rgb(30, 41, 59), rgb(71, 85, 105), rgb(148, 163, 184), st.font_bold)
+                }
+            }
+            ID_BTN_COPY_LOG | ID_BTN_CLEAR_LOG => {
+                (rgb(30, 41, 59), rgb(71, 85, 105), rgb(226, 232, 240), st.font_ui)
+            }
+            ID_ETCHER_BTN_FLASH_URL => (CLR_CARD_BG, accent, accent, st.font_bold),
+            _ => (accent, accent, CLR_WHITE, st.font_bold),
         };
-        draw_owner_button(dis.hDC, st.dpi, &dis.rcItem, &txt, st.font_bold, bg, brd, fg, pressed, disabled);
+        draw_owner_button(dis.hDC, st.dpi, &dis.rcItem, &txt, btn_font, bg, brd, fg, pressed, disabled);
     });
 }
 
@@ -2224,9 +2289,19 @@ fn paint_window_double_buffered(hwnd: HWND) {
                 }
             }
 
-            // 5. Bottom Execution Dock card + custom progress bar
-            let dock_rc = RECT { left: s(dpi, 14), top: s(dpi, 520), right: s(dpi, 1006), bottom: s(dpi, 682) };
-            draw_rounded_box(mem_dc, &dock_rc, s(dpi, 8), CLR_CARD_BG, CLR_BORDER, 1);
+            // 5. Bottom dark Active Operations Console Dock + custom progress bar
+            draw_operations_dock(
+                mem_dc,
+                dpi,
+                w,
+                h,
+                accent,
+                st.busy,
+                pv,
+                lang.is_pl(),
+                st.font_badge,
+                st.font_title,
+            );
 
             let prog_rc = RECT {
                 left: s(dpi, PROG_X),
@@ -2251,6 +2326,7 @@ fn poll_worker_messages() {
         let Some(state) = guard.as_mut() else { return };
         let mut refresh_v = false;
         let mut repaint_prog = false;
+        let mut repaint_dock = false;
 
         if state.busy {
             if let ProgressVisual::Indeterminate(_) = state.progress_visual {
@@ -2306,7 +2382,7 @@ fn poll_worker_messages() {
                 WorkerMsg::Done(res) => {
                     state.busy = false;
                     set_text(state.lbl_metrics, "");
-                    repaint_prog = true;
+                    repaint_dock = true;
                     match res {
                         Ok(summary) => {
                             state.progress_visual = ProgressVisual::Success;
@@ -2329,7 +2405,9 @@ fn poll_worker_messages() {
                 }
             }
         }
-        if repaint_prog {
+        if repaint_dock {
+            invalidate_dock(state);
+        } else if repaint_prog {
             invalidate_progress(state);
         }
         if refresh_v {
@@ -2353,27 +2431,68 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             paint_owner_button(dis);
             1
         }
+        WM_CTLCOLOREDIT => {
+            let ctrl_id = GetDlgCtrlID(lparam as HWND);
+            if ctrl_id == ID_EDIT_LOG as i32 {
+                let mut br = null_mut();
+                APP.with(|cell| {
+                    if let Ok(guard) = cell.try_borrow() {
+                        if let Some(st) = guard.as_ref() {
+                            br = st.term_brush;
+                        }
+                    }
+                });
+                SetBkMode(wparam as _, OPAQUE as i32);
+                SetBkColor(wparam as _, CLR_TERM_BG);
+                SetTextColor(wparam as _, CLR_TERM_TEXT);
+                br as LRESULT
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let ctrl_id = GetDlgCtrlID(lparam as HWND);
             let mut br = null_mut();
             let mut txt_clr = CLR_TEXT;
+            let mut opaque_bg: Option<u32> = None;
             APP.with(|cell| {
                 if let Ok(guard) = cell.try_borrow() {
                     if let Some(st) = guard.as_ref() {
-                        br = if ctrl_id == ID_CHK_USB_HDD as i32 {
-                            st.hwbar_brush
+                        if ctrl_id == ID_EDIT_LOG as i32 {
+                            br = st.term_brush;
+                            txt_clr = CLR_TERM_TEXT;
+                            opaque_bg = Some(CLR_TERM_BG);
+                        } else if ctrl_id == ID_LBL_STATUS as i32 {
+                            br = st.dock_brush;
+                            txt_clr = match st.progress_visual {
+                                ProgressVisual::Success => rgb(52, 211, 153),
+                                ProgressVisual::Error => rgb(252, 165, 165),
+                                _ => CLR_WHITE,
+                            };
+                            opaque_bg = Some(CLR_DOCK_BG);
+                        } else if ctrl_id == ID_LBL_METRICS as i32 {
+                            br = st.dock_brush;
+                            txt_clr = CLR_DOCK_METRICS;
+                            opaque_bg = Some(CLR_DOCK_BG);
                         } else {
-                            st.card_brush
-                        };
-                        if matches!(ctrl_id, 212 | 324 | 325 | 396 | 411 | 415 | 497 | 608 | 690 | 792)
-                            || ctrl_id == ID_LBL_METRICS as i32
-                        {
-                            txt_clr = CLR_TEXT_MUTED;
+                            br = if ctrl_id == ID_CHK_USB_HDD as i32 {
+                                st.hwbar_brush
+                            } else {
+                                st.card_brush
+                            };
+                            if matches!(ctrl_id, 212 | 324 | 325 | 396 | 411 | 415 | 497 | 608 | 690 | 792) {
+                                txt_clr = CLR_TEXT_MUTED;
+                            }
                         }
                     }
                 }
             });
-            SetBkMode(wparam as _, TRANSPARENT as i32);
+            if let Some(bg) = opaque_bg {
+                SetBkMode(wparam as _, OPAQUE as i32);
+                SetBkColor(wparam as _, bg);
+            } else {
+                SetBkMode(wparam as _, TRANSPARENT as i32);
+            }
             SetTextColor(wparam as _, txt_clr);
             br as LRESULT
         }
@@ -2711,6 +2830,43 @@ pub fn run_screenshot_all(is_admin: bool, out_dir: &Path) -> Result<(), String> 
     thread::sleep(std::time::Duration::from_millis(140));
     screenshot::capture_window_to_png(hwnd, &out_dir.join("tab2_rufus_en.png"))?;
 
+    unsafe { DestroyWindow(hwnd) };
+    Ok(())
+}
+
+/// Captures a preview screenshot of the Active Operations console dock in a busy state.
+pub fn run_screenshot_active(is_admin: bool, out_file: &Path) -> Result<(), String> {
+    if let Some(parent) = out_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+        }
+    }
+    let hwnd = create_main_window(is_admin, Lang::Pl, 0)?;
+    pump_messages(20);
+    APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.busy = true;
+            st.progress_visual = ProgressVisual::Determinate(64);
+            set_text(
+                st.lbl_status,
+                "Zapisywanie obrazu na PhysicalDrive2 (2.8 / 4.4 GiB)…",
+            );
+            set_text(st.lbl_metrics, "148.6 MB/s  ·  ETA 15s");
+            append_log(st, "Wybrano źródło: ubuntu-24.04.2-desktop-amd64.iso (4.4 GiB)");
+            append_log(st, "Zablokowano woluminy docelowe i wyczyszczono bufor zapisu");
+            append_log(st, "Zapisywanie sektor po sektorze: 64% (148.6 MB/s)");
+            invalidate_dock(st);
+        }
+    });
+    unsafe {
+        InvalidateRect(hwnd, null(), 0);
+        UpdateWindow(hwnd);
+    }
+    pump_messages(20);
+    thread::sleep(std::time::Duration::from_millis(160));
+    pump_messages(20);
+    screenshot::capture_window_to_png(hwnd, out_file)?;
     unsafe { DestroyWindow(hwnd) };
     Ok(())
 }

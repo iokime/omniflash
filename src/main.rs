@@ -94,6 +94,7 @@ fn main() {
                 | "--hash"
                 | "--generate-unattend"
                 | "--screenshot-all"
+                | "--screenshot-active"
                 | "--test-ui"
         )
     });
@@ -119,6 +120,7 @@ fn main() {
                omniflash.exe --hash <path>           Compute MD5/SHA-1/SHA-256/SHA-512\n\
                omniflash.exe --generate-unattend <p> Write default Win11 bypass autounattend.xml\n\
                omniflash.exe --screenshot-all <dir>  Capture live PNG screenshots of all 6 tabs\n\
+               omniflash.exe --screenshot-active <p> Capture active operations dock preview PNG\n\
                omniflash.exe --test-ui               Run automated E2E GUI verification",
             APP_VERSION
         );
@@ -223,6 +225,19 @@ fn main() {
             std::process::exit(1);
         }
         println!("Captured screenshots into {}", dir.display());
+        return;
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--screenshot-active") {
+        let out = args
+            .get(i + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("omniflash_active_dock.png"));
+        if let Err(e) = ui::run_screenshot_active(elevated, &out) {
+            eprintln!("Screenshot failed: {}", e);
+            std::process::exit(1);
+        }
+        println!("Captured active operations screenshot to {}", out.display());
         return;
     }
 
