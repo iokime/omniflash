@@ -225,6 +225,48 @@ fn open_zip_image_file(path: &Path) -> Result<OpenedStream, String> {
     })
 }
 
+/// Probe a remote HTTP/HTTPS URL to determine whether the server demands authentication (HTTP 401/407).
+/// Uses HEAD first, falling back to a 1-byte Range GET when servers reject HEAD.
+pub fn probe_url_requires_auth(url: &str) -> Result<bool, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("URL musi zaczynać się od http:// lub https://".to_string());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(12))
+        .timeout_read(std::time::Duration::from_secs(12))
+        .build();
+    let ua = "OmniFlash/1.4 (https://github.com/iokime/omniflash)";
+
+    match agent.head(trimmed).set("User-Agent", ua).call() {
+        Ok(_) => return Ok(false),
+        Err(ureq::Error::Status(401 | 407, _)) => return Ok(true),
+        Err(ureq::Error::Status(403 | 405 | 501, _)) => {
+            // Server does not allow HEAD; retry with a 1-byte Range GET below.
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("Serwer odpowiedział kodem HTTP {} dla {}", code, trimmed));
+        }
+        Err(e) => {
+            return Err(format!("Nie udało się sprawdzić adresu {}: {}", trimmed, e));
+        }
+    }
+
+    match agent
+        .get(trimmed)
+        .set("User-Agent", ua)
+        .set("Range", "bytes=0-0")
+        .call()
+    {
+        Ok(_) => Ok(false),
+        Err(ureq::Error::Status(401 | 407, _)) => Ok(true),
+        Err(ureq::Error::Status(code, _)) => {
+            Err(format!("Serwer odpowiedział kodem HTTP {} dla {}", code, trimmed))
+        }
+        Err(e) => Err(format!("Nie udało się sprawdzić adresu {}: {}", trimmed, e)),
+    }
+}
+
 pub fn open_image_source(source: &ImageSource) -> Result<OpenedStream, String> {
     match source {
         ImageSource::LocalFile(path) => {

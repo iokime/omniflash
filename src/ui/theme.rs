@@ -475,7 +475,7 @@ pub fn draw_operations_dock(
     // Full-width dark lower zone clearly separated from light canvas above
     let zone_rc = RECT {
         left: 0,
-        top: s(524),
+        top: s(540),
         right: client_w,
         bottom: client_h,
     };
@@ -484,9 +484,9 @@ pub fn draw_operations_dock(
     // State-reactive 3px structural separator bar (+ traveling light pulse while busy)
     let sep_rc = RECT {
         left: 0,
-        top: s(524),
+        top: s(540),
         right: client_w,
-        bottom: s(527),
+        bottom: s(543),
     };
     fill_rect_color(hdc, &sep_rc, sep_color);
     if busy && client_w > 0 {
@@ -498,7 +498,7 @@ pub fn draw_operations_dock(
         if br > bl {
             fill_rect_color(
                 hdc,
-                &RECT { left: bl, top: s(524), right: br, bottom: s(527) },
+                &RECT { left: bl, top: s(540), right: br, bottom: s(543) },
                 lighten(accent, 65),
             );
         }
@@ -507,16 +507,16 @@ pub fn draw_operations_dock(
     // Operations console card
     let card_rc = RECT {
         left: s(14),
-        top: s(534),
+        top: s(550),
         right: s(1006),
-        bottom: s(728),
+        bottom: s(744),
     };
     draw_rounded_box(hdc, &card_rc, s(8), CLR_DOCK_BG, border_color, border_w);
 
     // Console header strip inset inside card
     let inset = border_w.max(1);
     let hdr_top = card_rc.top + inset;
-    let hdr_bottom = s(570);
+    let hdr_bottom = s(586);
     let hdr_rc = RECT {
         left: card_rc.left + inset,
         top: hdr_top,
@@ -552,9 +552,9 @@ pub fn draw_operations_dock(
     // State pill badge (+ 3 animated GDI activity dots while busy)
     let pill_rc = RECT {
         left: s(26),
-        top: s(542),
+        top: s(558),
         right: s(138),
-        bottom: s(562),
+        bottom: s(578),
     };
     draw_rounded_box(hdc, &pill_rc, s(6), pill_bg, pill_bg, 1);
     if busy {
@@ -568,13 +568,13 @@ pub fn draw_operations_dock(
             };
             fill_rect_color(
                 hdc,
-                &RECT { left: s(dx), top: s(550), right: s(dx + 4), bottom: s(554) },
+                &RECT { left: s(dx), top: s(566), right: s(dx + 4), bottom: s(570) },
                 dot_clr,
             );
         }
         draw_text_in(
             hdc,
-            &RECT { left: s(56), top: s(542), right: s(134), bottom: s(562) },
+            &RECT { left: s(56), top: s(558), right: s(134), bottom: s(578) },
             pill_text,
             font_badge,
             pill_fg,
@@ -587,9 +587,9 @@ pub fn draw_operations_dock(
     // Section title
     let title_rc = RECT {
         left: s(148),
-        top: s(538),
+        top: s(554),
         right: s(320),
-        bottom: s(566),
+        bottom: s(582),
     };
     draw_text_in(
         hdc,
@@ -609,9 +609,9 @@ pub fn draw_operations_dock(
         if let Some(secs) = elapsed_secs {
             let t_rc = RECT {
                 left: s(326),
-                top: s(542),
+                top: s(558),
                 right: s(404),
-                bottom: s(562),
+                bottom: s(578),
             };
             draw_rounded_box(hdc, &t_rc, s(6), CLR_TERM_BG, CLR_DOCK_BORDER, 1);
             let txt = format!("⏱ {:02}:{:02}", secs / 60, secs % 60);
@@ -622,9 +622,9 @@ pub fn draw_operations_dock(
     // Recessed terminal log frame (ID_EDIT_LOG sits cleanly inside without 3D edge)
     let term_rc = RECT {
         left: s(26),
-        top: s(628),
+        top: s(644),
         right: s(994),
-        bottom: s(718),
+        bottom: s(734),
     };
     draw_rounded_box(hdc, &term_rc, s(6), CLR_TERM_BG, CLR_DOCK_BORDER, 1);
 }
@@ -742,7 +742,91 @@ pub fn draw_diag_subtab(
     );
 }
 
-pub fn draw_smart_summary_strip(
+pub fn draw_target_drive_frame(
+    hdc: HDC,
+    dpi: u32,
+    is_pl: bool,
+    font_badge: HFONT,
+    font_bold: HFONT,
+    font_sub: HFONT,
+) {
+    let s = |v: i32| scale_px(dpi, v);
+    let border_clr = rgb(3, 105, 161); // Sky-700 high-visibility target frame
+    let fill_clr = rgb(240, 249, 255); // Sky-50 subtle tint
+    let badge_bg = rgb(2, 132, 199);   // Sky-600
+    let box_rc = RECT {
+        left: s(14),
+        top: s(56),
+        right: s(1006),
+        bottom: s(114),
+    };
+    // Distinct 2px framed target box around the selected drive
+    draw_rounded_box(hdc, &box_rc, s(8), fill_clr, border_clr, s(2).max(2));
+
+    // Left accent edge bar inside frame
+    fill_rect_color(
+        hdc,
+        &RECT { left: box_rc.left + s(2), top: box_rc.top + s(6), right: box_rc.left + s(6), bottom: box_rc.bottom - s(6) },
+        badge_bg,
+    );
+
+    // Top-left prominent badge + explicit destination caption
+    let badge_rc = RECT {
+        left: s(26),
+        top: s(61),
+        right: s(126),
+        bottom: s(77),
+    };
+    draw_rounded_box(hdc, &badge_rc, s(4), badge_bg, badge_bg, 1);
+    draw_text_in(
+        hdc,
+        &badge_rc,
+        if is_pl { "CEL ZAPISU" } else { "TARGET DRIVE" },
+        font_badge,
+        CLR_WHITE,
+        DT_CENTER,
+    );
+
+    let lbl_rc = RECT {
+        left: s(134),
+        top: s(60),
+        right: s(700),
+        bottom: s(78),
+    };
+    draw_text_in(
+        hdc,
+        &lbl_rc,
+        if is_pl {
+            "Dysk docelowy — ten nośnik jest celem operacji zapisu i formatowania"
+        } else {
+            "Destination drive — all write and format operations target this device"
+        },
+        font_bold,
+        rgb(12, 74, 110),
+        DT_LEFT,
+    );
+
+    let hint_rc = RECT {
+        left: s(706),
+        top: s(60),
+        right: s(994),
+        bottom: s(78),
+    };
+    draw_text_in(
+        hdc,
+        &hint_rc,
+        if is_pl {
+            "Sprawdź przed startem"
+        } else {
+            "Verify before flashing"
+        },
+        font_sub,
+        rgb(3, 105, 161),
+        DT_RIGHT,
+    );
+}
+
+pub fn draw_smart_dashboard(
     hdc: HDC,
     dpi: u32,
     report: Option<&crate::core::smart::DiskSmartReport>,
@@ -751,101 +835,295 @@ pub fn draw_smart_summary_strip(
     font_title: HFONT,
     font_sub: HFONT,
     font_bold: HFONT,
+    font_mono: HFONT,
 ) {
-    use crate::core::smart::{format_decimal_tb, SmartHealth};
+    use crate::core::disks::format_bytes;
+    use crate::core::smart::SmartHealth;
     let s = |v: i32| scale_px(dpi, v);
 
-    let (h_bg, h_brd, h_txt, h_val) = match report.map(|r| r.health) {
-        Some(SmartHealth::Good(_)) => (rgb(236, 253, 245), CLR_SUCCESS, rgb(6, 95, 70), report.unwrap().health.label(is_pl)),
-        Some(SmartHealth::Caution) => (rgb(255, 251, 235), CLR_WARNING, rgb(146, 64, 14), report.unwrap().health.label(is_pl)),
-        Some(SmartHealth::Bad) => (rgb(254, 242, 242), CLR_ERROR, rgb(153, 27, 27), report.unwrap().health.label(is_pl)),
-        _ => (rgb(241, 245, 249), CLR_BORDER, CLR_TEXT_MUTED, if is_pl { "BRAK SMART".to_string() } else { "NO SMART".to_string() }),
+    let Some(r) = report else {
+        let empty_rc = RECT { left: s(28), top: s(274), right: s(992), bottom: s(514) };
+        draw_rounded_box(hdc, &empty_rc, s(8), CLR_CARD_HDR, CLR_BORDER, 1);
+        draw_text_in(
+            hdc,
+            &empty_rc,
+            if is_pl { "Wybierz dysk powyżej, aby wczytać parametry." } else { "Select a drive above to load diagnostics." },
+            font_bold,
+            CLR_TEXT_MUTED,
+            DT_CENTER,
+        );
+        return;
     };
 
-    // Health tile
-    let h_rc = RECT { left: s(28), top: s(257), right: s(180), bottom: s(323) };
-    draw_rounded_box(hdc, &h_rc, s(6), h_bg, h_brd, 1);
-    let hl_rc = RECT { left: s(34), top: s(262), right: s(174), bottom: s(280) };
-    draw_text_in(hdc, &hl_rc, if is_pl { "STAN ZDROWIA" } else { "HEALTH STATUS" }, font_badge, h_txt, DT_CENTER);
-    let hv_rc = RECT { left: s(32), top: s(280), right: s(176), bottom: s(308) };
-    draw_text_in(hdc, &hv_rc, &h_val, font_title, h_txt, DT_CENTER);
-    if let Some(r) = report {
-        let sub = r.smart_source.as_str();
-        let hs_rc = RECT { left: s(32), top: s(304), right: s(176), bottom: s(320) };
-        draw_text_in(hdc, &hs_rc, sub, font_sub, h_txt, DT_CENTER);
+    // ── Top Row: 3 clean visual cards (y = 272..362) ──
+    let top_y = 272;
+    let top_b = 362;
+
+    // 1. Health card (x = 28..234)
+    let (h_bg, h_brd, h_txt, h_bar, h_pill) = match r.health {
+        SmartHealth::Good(_) => (rgb(236, 253, 245), rgb(16, 185, 129), rgb(6, 95, 70), CLR_SUCCESS, if is_pl { "DOBRY" } else { "GOOD" }),
+        SmartHealth::Caution => (rgb(255, 251, 235), rgb(245, 158, 11), rgb(146, 64, 14), CLR_WARNING, if is_pl { "UWAGA" } else { "CAUTION" }),
+        SmartHealth::Bad => (rgb(254, 242, 242), rgb(239, 68, 68), rgb(153, 27, 27), CLR_ERROR, if is_pl { "ZŁY" } else { "BAD" }),
+        SmartHealth::Unknown => (rgb(248, 250, 252), CLR_BORDER, CLR_TEXT_MUTED, rgb(148, 163, 184), if is_pl { "BRAK" } else { "N/A" }),
+    };
+    draw_rounded_box(hdc, &RECT { left: s(28), top: s(top_y), right: s(234), bottom: s(top_b) }, s(8), h_bg, h_brd, 1);
+    draw_text_in(hdc, &RECT { left: s(40), top: s(top_y + 7), right: s(156), bottom: s(top_y + 24) }, if is_pl { "ZDROWIE" } else { "HEALTH" }, font_badge, h_txt, DT_LEFT);
+    let hp_rc = RECT { left: s(160), top: s(top_y + 7), right: s(222), bottom: s(top_y + 24) };
+    draw_rounded_box(hdc, &hp_rc, s(4), h_bar, h_bar, 1);
+    draw_text_in(hdc, &hp_rc, h_pill, font_badge, if matches!(r.health, SmartHealth::Caution) { CLR_HEADER_BG } else { CLR_WHITE }, DT_CENTER);
+
+    let h_big = r.health_pct.map(|p| format!("{}%", p)).unwrap_or_else(|| if matches!(r.health, SmartHealth::Unknown) { "—".into() } else { h_pill.into() });
+    draw_text_in(hdc, &RECT { left: s(40), top: s(top_y + 26), right: s(222), bottom: s(top_y + 52) }, &h_big, font_title, h_txt, DT_LEFT);
+
+    // Health bar track
+    let hb_trk = RECT { left: s(40), top: s(top_y + 56), right: s(222), bottom: s(top_y + 65) };
+    draw_rounded_box(hdc, &hb_trk, s(4), rgb(226, 232, 240), rgb(203, 213, 225), 1);
+    if let Some(pct) = r.health_pct {
+        let fw = (((hb_trk.right - hb_trk.left - 2) as u64 * pct.min(100) as u64) / 100) as i32;
+        if fw > 2 {
+            draw_rounded_box(hdc, &RECT { left: hb_trk.left + 1, top: hb_trk.top + 1, right: hb_trk.left + 1 + fw, bottom: hb_trk.bottom - 1 }, s(3), h_bar, h_bar, 1);
+        }
+    }
+    let spare_line = match (r.available_spare_pct, r.available_spare_thresh_pct) {
+        (Some(sp), Some(thr)) => if is_pl { format!("Rezerwa: {}%  ·  Próg: {}%", sp, thr) } else { format!("Spare: {}%  ·  Thresh: {}%", sp, thr) },
+        (Some(sp), None) => if is_pl { format!("Rezerwa: {}%", sp) } else { format!("Spare: {}%", sp) },
+        _ => if is_pl { "Brak danych rezerwy".into() } else { "No spare telemetry".into() },
+    };
+    draw_text_in(hdc, &RECT { left: s(40), top: s(top_y + 69), right: s(224), bottom: s(top_y + 85) }, &spare_line, font_sub, h_txt, DT_LEFT);
+
+    // 2. Temperature card (x = 244..440)
+    let temp = r.temp_c;
+    let (t_bg, t_brd, t_txt, t_bar) = match temp {
+        Some(t) if t >= 70 => (rgb(254, 242, 242), rgb(239, 68, 68), rgb(153, 27, 27), CLR_ERROR),
+        Some(t) if t >= 55 => (rgb(255, 251, 235), rgb(245, 158, 11), rgb(146, 64, 14), CLR_WARNING),
+        Some(_) => (rgb(240, 249, 255), rgb(2, 132, 199), rgb(7, 89, 133), rgb(2, 132, 199)),
+        None => (rgb(248, 250, 252), CLR_BORDER, CLR_TEXT_MUTED, rgb(148, 163, 184)),
+    };
+    draw_rounded_box(hdc, &RECT { left: s(244), top: s(top_y), right: s(440), bottom: s(top_b) }, s(8), t_bg, t_brd, 1);
+    draw_text_in(hdc, &RECT { left: s(256), top: s(top_y + 7), right: s(428), bottom: s(top_y + 24) }, if is_pl { "TEMPERATURA" } else { "TEMPERATURE" }, font_badge, t_txt, DT_LEFT);
+    let t_big = temp.map(|t| format!("{} °C", t)).unwrap_or_else(|| "—".into());
+    draw_text_in(hdc, &RECT { left: s(256), top: s(top_y + 26), right: s(344), bottom: s(top_y + 52) }, &t_big, font_title, t_txt, DT_LEFT);
+    if let Some(w) = r.temp_warn_c {
+        draw_text_in(
+            hdc,
+            &RECT { left: s(340), top: s(top_y + 30), right: s(428), bottom: s(top_y + 49) },
+            &format!("{}: {}°", if is_pl { "Próg" } else { "Warn" }, w),
+            font_sub,
+            t_txt,
+            DT_RIGHT,
+        );
+    }
+    let tb_trk = RECT { left: s(256), top: s(top_y + 56), right: s(428), bottom: s(top_y + 65) };
+    draw_rounded_box(hdc, &tb_trk, s(4), rgb(226, 232, 240), rgb(203, 213, 225), 1);
+    if let Some(t) = temp {
+        let ratio = ((t.clamp(0, 95)) as f32 / 95.0).clamp(0.03, 1.0);
+        let fw = ((tb_trk.right - tb_trk.left - 2) as f32 * ratio) as i32;
+        draw_rounded_box(hdc, &RECT { left: tb_trk.left + 1, top: tb_trk.top + 1, right: tb_trk.left + 1 + fw, bottom: tb_trk.bottom - 1 }, s(3), t_bar, t_bar, 1);
+    }
+    if let Some(w) = r.temp_warn_c {
+        let ratio = ((w.clamp(0, 95)) as f32 / 95.0).clamp(0.0, 1.0);
+        let tx = tb_trk.left + 1 + ((tb_trk.right - tb_trk.left - 2) as f32 * ratio) as i32;
+        fill_rect_color(hdc, &RECT { left: tx, top: tb_trk.top - s(2), right: tx + s(2).max(2), bottom: tb_trk.bottom + s(2) }, CLR_ERROR);
+    }
+    let sens_txt = if !r.temp_sensors_c.is_empty() {
+        r.temp_sensors_c
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(i, t)| format!("S{}: {}°C", i + 1, t))
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    } else if temp.is_some() {
+        if is_pl { "Czujnik kontrolera".into() } else { "Controller sensor".into() }
+    } else {
+        if is_pl { "Brak czujnika".into() } else { "No sensor".into() }
+    };
+    draw_text_in(hdc, &RECT { left: s(256), top: s(top_y + 69), right: s(430), bottom: s(top_y + 85) }, &sens_txt, font_sub, t_txt, DT_LEFT);
+
+    // 3. Hardware Identity, Volume Bar & Feature Pills (x = 450..992)
+    draw_rounded_box(hdc, &RECT { left: s(450), top: s(top_y), right: s(992), bottom: s(top_b) }, s(8), CLR_CARD_HDR, CLR_BORDER, 1);
+    let draw_kv_mini = |x: i32, y: i32, w: i32, lbl: &str, val: &str| {
+        draw_text_in(hdc, &RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 13) }, lbl, font_sub, CLR_TEXT_MUTED, DT_LEFT);
+        draw_text_in(hdc, &RECT { left: s(x), top: s(y + 12), right: s(x + w), bottom: s(y + 28) }, val, font_bold, CLR_TEXT, DT_LEFT | 0x8000);
+    };
+
+    let fw_val = if r.firmware.is_empty() { "—" } else { &r.firmware };
+    let sn_val = if r.serial.is_empty() { "—" } else { &r.serial };
+    let bus_sec = format!("{} · {} / {} B", r.bus_type, r.logical_sector, r.physical_sector);
+    let vol_lbl = if r.drive_letters.is_empty() {
+        r.partition_style.clone()
+    } else {
+        match (r.free_bytes, r.total_volume_bytes) {
+            (Some(free), Some(tot)) if tot > 0 => format!("{}  ({} {})", r.drive_letters.join(", "), format_bytes(free), if is_pl { "wolne" } else { "free" }),
+            _ => r.drive_letters.join(", "),
+        }
+    };
+
+    draw_kv_mini(464, top_y + 6, 130, "Firmware", fw_val);
+    draw_kv_mini(602, top_y + 6, 200, if is_pl { "Numer seryjny" } else { "Serial number" }, sn_val);
+    draw_kv_mini(810, top_y + 6, 170, if is_pl { "Magistrala · Sektory" } else { "Bus · Sectors" }, &bus_sec);
+
+    // Volume usage bar (if mounted)
+    let vol_lbl_title = if is_pl { "Woluminy · Miejsce" } else { "Volumes · Free space" };
+    draw_text_in(hdc, &RECT { left: s(464), top: s(top_y + 38), right: s(640), bottom: s(top_y + 52) }, vol_lbl_title, font_sub, CLR_TEXT_MUTED, DT_LEFT);
+    draw_text_in(hdc, &RECT { left: s(464), top: s(top_y + 50), right: s(740), bottom: s(top_y + 65) }, &vol_lbl, font_bold, CLR_TEXT, DT_LEFT | 0x8000);
+    if let (Some(free), Some(tot)) = (r.free_bytes, r.total_volume_bytes) {
+        if tot > 0 {
+            let used = tot.saturating_sub(free);
+            let used_pct = ((used as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+            let vb = RECT { left: s(750), top: s(top_y + 52), right: s(978), bottom: s(top_y + 61) };
+            draw_rounded_box(hdc, &vb, s(4), rgb(226, 232, 240), rgb(203, 213, 225), 1);
+            let fw = ((vb.right - vb.left - 2) as f64 * used_pct / 100.0) as i32;
+            let bar_c = if used_pct >= 90.0 { CLR_ERROR } else if used_pct >= 75.0 { CLR_WARNING } else { TAB_ACCENTS[5] };
+            if fw > 2 {
+                draw_rounded_box(hdc, &RECT { left: vb.left + 1, top: vb.top + 1, right: vb.left + 1 + fw, bottom: vb.bottom - 1 }, s(3), bar_c, bar_c, 1);
+            }
+            draw_text_in(
+                hdc,
+                &RECT { left: s(750), top: s(top_y + 38), right: s(978), bottom: s(top_y + 51) },
+                &format!("{:.0}% {}", used_pct, if is_pl { "zajęte" } else { "used" }),
+                font_sub,
+                CLR_TEXT_MUTED,
+                DT_RIGHT,
+            );
+        }
     }
 
-    // Temperature tile
-    let temp = report.and_then(|r| r.temp_c);
-    let (t_bg, t_brd, t_txt) = match temp {
-        Some(t) if t >= 70 => (rgb(254, 242, 242), CLR_ERROR, rgb(153, 27, 27)),
-        Some(t) if t >= 55 => (rgb(255, 251, 235), CLR_WARNING, rgb(146, 64, 14)),
-        Some(_) => (rgb(240, 249, 255), rgb(2, 132, 199), rgb(7, 89, 133)),
-        None => (rgb(241, 245, 249), CLR_BORDER, CLR_TEXT_MUTED),
-    };
-    let t_rc = RECT { left: s(188), top: s(257), right: s(310), bottom: s(323) };
-    draw_rounded_box(hdc, &t_rc, s(6), t_bg, t_brd, 1);
-    let tl_rc = RECT { left: s(192), top: s(262), right: s(306), bottom: s(280) };
-    draw_text_in(hdc, &tl_rc, if is_pl { "TEMPERATURA" } else { "TEMPERATURE" }, font_badge, t_txt, DT_CENTER);
-    let tv_rc = RECT { left: s(192), top: s(280), right: s(306), bottom: s(308) };
-    let t_str = temp.map(|t| format!("{} °C", t)).unwrap_or_else(|| "—".to_string());
-    draw_text_in(hdc, &tv_rc, &t_str, font_title, t_txt, DT_CENTER);
-    let t_sub = match report.and_then(|r| r.temp_warn_c) {
-        Some(w) => format!("{}: {} °C", if is_pl { "Próg" } else { "Warn" }, w),
-        None => "—".to_string(),
-    };
-    let ts_rc = RECT { left: s(192), top: s(304), right: s(306), bottom: s(320) };
-    draw_text_in(hdc, &ts_rc, &t_sub, font_sub, t_txt, DT_CENTER);
-
-    // Specs & counters box
-    let box_rc = RECT { left: s(318), top: s(257), right: s(992), bottom: s(323) };
-    draw_rounded_box(hdc, &box_rc, s(6), CLR_CARD_HDR, CLR_BORDER, 1);
-
-    let (c1, c2, c3, c4, c5, c6) = if let Some(r) = report {
-        let fw_std = format!(
-            "{}  ·  {}",
-            if r.firmware.is_empty() { "—" } else { &r.firmware },
-            if r.interface_standard.is_empty() { &r.bus_type } else { &r.interface_standard }
-        );
-        let feat = if r.features.is_empty() {
-            "—".to_string()
-        } else {
-            r.features
-                .iter()
-                .map(|f| if f == "NCQ/Queueing" { "NCQ" } else { f.as_str() })
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(", ")
+    // Neat feature pills strip (bottom of identity card)
+    let mut px = 464i32;
+    let mut tags: Vec<String> = Vec::new();
+    if !r.interface_standard.is_empty() && r.interface_standard != r.bus_type {
+        tags.push(r.interface_standard.clone());
+    }
+    if !r.media_type.is_empty() {
+        tags.push(r.media_type.clone());
+    }
+    for f in &r.features {
+        let short = match f.as_str() {
+            "NCQ/Queueing" => "NCQ",
+            "TRIM/DSM" => "TRIM",
+            "WriteZeroes" => "WrZero",
+            other => other,
         };
-        let sec_feat = format!("{}/{}B · {}", r.logical_sector, r.physical_sector, feat);
-        let reads = r.total_read_bytes.map(format_decimal_tb).unwrap_or_else(|| "—".into());
-        let writes = r.total_write_bytes.map(format_decimal_tb).unwrap_or_else(|| "—".into());
-        let poh = r.power_on_hours.map(|h| format!("{} h", h)).unwrap_or_else(|| "—".into());
-        let pc_err = format!(
-            "{}  /  {}",
-            r.power_cycles.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-            r.media_errors.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+        if !tags.iter().any(|t| t == short) {
+            tags.push(short.to_string());
+        }
+    }
+    for tag in tags.iter().take(7) {
+        let tw = (tag.chars().count() as i32 * 6 + 14).clamp(40, 96);
+        if px + tw > 982 {
+            break;
+        }
+        let trc = RECT { left: s(px), top: s(top_y + 68), right: s(px + tw), bottom: s(top_y + 84) };
+        draw_rounded_box(hdc, &trc, s(4), rgb(226, 232, 240), rgb(203, 213, 225), 1);
+        draw_text_in(hdc, &trc, tag, font_badge, rgb(30, 41, 59), DT_CENTER);
+        px += tw + 5;
+    }
+
+    // ── Bottom Area: Structured, zero-duplication telemetry grid (y = 370..518) ──
+    let bot_y = 370;
+    let bot_b = 518;
+
+    let status_clr = |st: &str| -> (COLORREF, COLORREF, &'static str) {
+        match st {
+            "OK" => (rgb(16, 185, 129), rgb(6, 95, 70), "OK"),
+            "WARN" => (rgb(245, 158, 11), rgb(146, 64, 14), if is_pl { "UWAGA" } else { "WARN" }),
+            "BAD" => (rgb(239, 68, 68), rgb(153, 27, 27), if is_pl { "BŁĄD" } else { "BAD" }),
+            _ => (rgb(148, 163, 184), CLR_TEXT_MUTED, "INFO"),
+        }
+    };
+
+    if r.attributes.is_empty() {
+        let er = RECT { left: s(28), top: s(bot_y), right: s(992), bottom: s(bot_b) };
+        draw_rounded_box(hdc, &er, s(8), CLR_CARD_HDR, CLR_BORDER, 1);
+        let msg = if is_pl {
+            "Kontroler / czytnik nie udostępnia tabeli atrybutów S.M.A.R.T."
+        } else {
+            "This controller / bridge does not expose a S.M.A.R.T. attribute table."
+        };
+        draw_text_in(hdc, &RECT { left: s(48), top: s(bot_y + 42), right: s(972), bottom: s(bot_y + 68) }, msg, font_title, CLR_TEXT, DT_CENTER);
+        let detail = r.notes.first().cloned().unwrap_or_else(|| {
+            if is_pl {
+                format!("Wykryty nośnik: {}  ·  {}  ·  {}", r.model, r.bus_type, format_bytes(r.size_bytes))
+            } else {
+                format!("Detected device: {}  ·  {}  ·  {}", r.model, r.bus_type, format_bytes(r.size_bytes))
+            }
+        });
+        draw_text_in(hdc, &RECT { left: s(48), top: s(bot_y + 72), right: s(972), bottom: s(bot_y + 96) }, &detail, font_sub, CLR_TEXT_MUTED, DT_CENTER);
+        return;
+    }
+
+    let is_nvme = r.smart_source.contains("NVMe");
+    if is_nvme {
+        // Two balanced panels with ZERO empty "— — —" columns and ZERO duplication of top cards
+        let find_attr = |id: &str| r.attributes.iter().find(|a| a.id == id);
+        let left_ids: &[&str] = &["06", "07", "08", "09", "0C", "0A", "0B"];
+        let right_ids: &[&str] = &["01", "0E", "0F", "0D", "05", "10", "11"];
+
+        let draw_panel = |x1: i32, x2: i32, title: &str, ids: &[&str]| {
+            draw_rounded_box(hdc, &RECT { left: s(x1), top: s(bot_y), right: s(x2), bottom: s(bot_b) }, s(8), CLR_CARD_BG, CLR_BORDER, 1);
+            // Header strip
+            fill_rect_color(hdc, &RECT { left: s(x1) + 1, top: s(bot_y) + 1, right: s(x2) - 1, bottom: s(bot_y + 22) }, CLR_CARD_HDR);
+            fill_rect_color(hdc, &RECT { left: s(x1) + 1, top: s(bot_y + 22), right: s(x2) - 1, bottom: s(bot_y + 23) }, CLR_DIVIDER);
+            draw_text_in(hdc, &RECT { left: s(x1 + 12), top: s(bot_y + 2), right: s(x2 - 12), bottom: s(bot_y + 21) }, title, font_badge, CLR_TEXT_MUTED, DT_LEFT);
+
+            let mut ry = bot_y + 24;
+            let row_h = 17;
+            for (idx, id) in ids.iter().enumerate() {
+                if let Some(a) = find_attr(id) {
+                    if idx % 2 == 1 {
+                        fill_rect_color(hdc, &RECT { left: s(x1) + 1, top: s(ry), right: s(x2) - 1, bottom: s(ry + row_h) }, rgb(248, 250, 252));
+                    }
+                    let (dot_c, txt_c, st_lbl) = status_clr(a.status);
+                    // Small status indicator dot
+                    fill_rect_color(hdc, &RECT { left: s(x1 + 12), top: s(ry + 6), right: s(x1 + 18), bottom: s(ry + 12) }, dot_c);
+                    draw_text_in(hdc, &RECT { left: s(x1 + 24), top: s(ry), right: s(x2 - 196), bottom: s(ry + row_h) }, &a.name, font_sub, CLR_TEXT, DT_LEFT | 0x8000);
+                    draw_text_in(hdc, &RECT { left: s(x2 - 194), top: s(ry), right: s(x2 - 60), bottom: s(ry + row_h) }, &a.raw_value, font_mono, CLR_TEXT, DT_RIGHT);
+                    draw_text_in(hdc, &RECT { left: s(x2 - 54), top: s(ry), right: s(x2 - 10), bottom: s(ry + row_h) }, st_lbl, font_badge, txt_c, DT_RIGHT);
+                    ry += row_h;
+                }
+            }
+        };
+
+        draw_panel(
+            28,
+            504,
+            if is_pl { "AKTYWNOŚĆ I ŻYWOTNOŚĆ" } else { "ACTIVITY & ENDURANCE" },
+            left_ids,
         );
-        (fw_std, sec_feat, reads, poh, pc_err, writes)
+        draw_panel(
+            516,
+            992,
+            if is_pl { "NIEZAWODNOŚĆ I TEMPERATURA" } else { "RELIABILITY & THERMAL" },
+            right_ids,
+        );
     } else {
-        ("—".into(), "—".into(), "—".into(), "—".into(), "—".into(), "—".into())
-    };
+        // ATA / SATA compact GDI table with real Cur / Worst / Thresh columns
+        draw_rounded_box(hdc, &RECT { left: s(28), top: s(bot_y), right: s(992), bottom: s(bot_b) }, s(8), CLR_CARD_BG, CLR_BORDER, 1);
+        fill_rect_color(hdc, &RECT { left: s(29), top: s(bot_y + 1), right: s(991), bottom: s(bot_y + 22) }, CLR_CARD_HDR);
+        fill_rect_color(hdc, &RECT { left: s(29), top: s(bot_y + 22), right: s(991), bottom: s(bot_y + 23) }, CLR_DIVIDER);
+        draw_text_in(hdc, &RECT { left: s(40), top: s(bot_y + 2), right: s(82), bottom: s(bot_y + 21) }, "ID", font_badge, CLR_TEXT_MUTED, DT_LEFT);
+        draw_text_in(hdc, &RECT { left: s(86), top: s(bot_y + 2), right: s(480), bottom: s(bot_y + 21) }, if is_pl { "PARAMETR" } else { "ATTRIBUTE" }, font_badge, CLR_TEXT_MUTED, DT_LEFT);
+        draw_text_in(hdc, &RECT { left: s(490), top: s(bot_y + 2), right: s(670), bottom: s(bot_y + 21) }, if is_pl { "BIEŻ. / NAJG. / PRÓG" } else { "CUR / WORST / THRESH" }, font_badge, CLR_TEXT_MUTED, DT_CENTER);
+        draw_text_in(hdc, &RECT { left: s(680), top: s(bot_y + 2), right: s(880), bottom: s(bot_y + 21) }, if is_pl { "WARTOŚĆ" } else { "RAW VALUE" }, font_badge, CLR_TEXT_MUTED, DT_RIGHT);
+        draw_text_in(hdc, &RECT { left: s(890), top: s(bot_y + 2), right: s(980), bottom: s(bot_y + 21) }, if is_pl { "STAN" } else { "STATE" }, font_badge, CLR_TEXT_MUTED, DT_RIGHT);
 
-    let cell = |x: i32, y: i32, w: i32, lbl: &str, val: &str| {
-        let lr = RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 13) };
-        let vr = RECT { left: s(x), top: s(y + 12), right: s(x + w), bottom: s(y + 28) };
-        draw_text_in(hdc, &lr, lbl, font_sub, CLR_TEXT_MUTED, DT_LEFT);
-        draw_text_in(hdc, &vr, val, font_bold, CLR_TEXT, DT_LEFT | 0x8000 /* DT_END_ELLIPSIS */);
-    };
-
-    // Row 1
-    cell(330, 261, 192, if is_pl { "Firmware · Standard" } else { "Firmware · Standard" }, &c1);
-    cell(530, 261, 276, if is_pl { "Sektory · Funkcje" } else { "Sectors · Features" }, &c2);
-    cell(816, 261, 166, if is_pl { "Suma odczytów" } else { "Host Reads" }, &c3);
-    // Row 2
-    cell(330, 291, 192, if is_pl { "Czas pracy (POH)" } else { "Power-On Hours" }, &c4);
-    cell(530, 291, 276, if is_pl { "Włączenia / Błędy nośnika" } else { "Power Cycles / Media Err" }, &c5);
-    cell(816, 291, 166, if is_pl { "Suma zapisów (TBW)" } else { "Host Writes (TBW)" }, &c6);
+        let mut ry = bot_y + 24;
+        let row_h = 17;
+        for (idx, a) in r.attributes.iter().take(7).enumerate() {
+            if idx % 2 == 1 {
+                fill_rect_color(hdc, &RECT { left: s(29), top: s(ry), right: s(991), bottom: s(ry + row_h) }, rgb(248, 250, 252));
+            }
+            let (dot_c, txt_c, st_lbl) = status_clr(a.status);
+            draw_text_in(hdc, &RECT { left: s(40), top: s(ry), right: s(82), bottom: s(ry + row_h) }, &a.id, font_mono, CLR_TEXT_MUTED, DT_LEFT);
+            draw_text_in(hdc, &RECT { left: s(86), top: s(ry), right: s(480), bottom: s(ry + row_h) }, &a.name, font_sub, CLR_TEXT, DT_LEFT | 0x8000);
+            draw_text_in(hdc, &RECT { left: s(490), top: s(ry), right: s(670), bottom: s(ry + row_h) }, &format!("{} / {} / {}", a.current, a.worst, a.threshold), font_mono, CLR_TEXT_MUTED, DT_CENTER);
+            draw_text_in(hdc, &RECT { left: s(680), top: s(ry), right: s(880), bottom: s(ry + row_h) }, &a.raw_value, font_mono, CLR_TEXT, DT_RIGHT);
+            fill_rect_color(hdc, &RECT { left: s(900), top: s(ry + 6), right: s(906), bottom: s(ry + 12) }, dot_c);
+            draw_text_in(hdc, &RECT { left: s(910), top: s(ry), right: s(980), bottom: s(ry + row_h) }, st_lbl, font_badge, txt_c, DT_RIGHT);
+            ry += row_h;
+        }
+    }
 }
 
 pub fn draw_diskmark_bars(
@@ -862,9 +1140,9 @@ pub fn draw_diskmark_bars(
     let s = |v: i32| scale_px(dpi, v);
     let panel_rc = RECT {
         left: s(28),
-        top: s(284),
+        top: s(300),
         right: s(992),
-        bottom: s(452),
+        bottom: s(468),
     };
     let bg_dark = rgb(15, 23, 42); // #0F172A
     let brd_dark = rgb(51, 65, 85); // #334155
@@ -873,8 +1151,8 @@ pub fn draw_diskmark_bars(
     let plot_left = 150i32;
     let plot_right = 978i32;
     let plot_w = (plot_right - plot_left) as f64;
-    let plot_top = 311i32;
-    let plot_bottom = 435i32;
+    let plot_top = 327i32;
+    let plot_bottom = 451i32;
 
     // Determine peak measured throughput & axis maximum (auto-expand for PCIe Gen5)
     let mut peak_mb = 0.0f64;
@@ -945,10 +1223,10 @@ pub fn draw_diskmark_bars(
     let clr_write_hi = rgb(252, 211, 77);
     let clr_write_txt = rgb(253, 230, 138);
 
-    fill_rect_color(hdc, &RECT { left: s(38), top: s(292), right: s(47), bottom: s(301) }, clr_read);
-    draw_text_in(hdc, &RECT { left: s(51), top: s(288), right: s(102), bottom: s(306) }, if is_pl { "ODCZYT" } else { "READ" }, font_badge, clr_read_hi, DT_LEFT);
-    fill_rect_color(hdc, &RECT { left: s(96), top: s(292), right: s(105), bottom: s(301) }, clr_write);
-    draw_text_in(hdc, &RECT { left: s(109), top: s(288), right: s(148), bottom: s(306) }, if is_pl { "ZAPIS" } else { "WRITE" }, font_badge, clr_write_hi, DT_LEFT);
+    fill_rect_color(hdc, &RECT { left: s(38), top: s(308), right: s(47), bottom: s(317) }, clr_read);
+    draw_text_in(hdc, &RECT { left: s(51), top: s(304), right: s(102), bottom: s(322) }, if is_pl { "ODCZYT" } else { "READ" }, font_badge, clr_read_hi, DT_LEFT);
+    fill_rect_color(hdc, &RECT { left: s(96), top: s(308), right: s(105), bottom: s(317) }, clr_write);
+    draw_text_in(hdc, &RECT { left: s(109), top: s(304), right: s(148), bottom: s(322) }, if is_pl { "ZAPIS" } else { "WRITE" }, font_badge, clr_write_hi, DT_LEFT);
 
     // Helper for crisp HiDPI dashed vertical lines (avoids Win32 1px-only PS_DASH limitation)
     let draw_dashed_vline = |x_log: i32, y_start: i32, y_end: i32, clr: COLORREF| {
@@ -985,7 +1263,7 @@ pub fn draw_diskmark_bars(
     for i in 0..4 {
         let (pl, pr) = pills[i];
         let m = &markers[i];
-        let prc = RECT { left: s(pl), top: s(288), right: s(pr), bottom: s(305) };
+        let prc = RECT { left: s(pl), top: s(304), right: s(pr), bottom: s(321) };
         draw_rounded_box(hdc, &prc, s(4), m.pill_bg, m.line_clr, 1);
         draw_text_in(hdc, &prc, m.label, font_badge, m.line_clr, DT_CENTER);
 
@@ -994,10 +1272,10 @@ pub fn draw_diskmark_bars(
         if xs[i] < pl || xs[i] > pr {
             let lx = cx.min(xs[i]);
             let rx = cx.max(xs[i]);
-            fill_rect_color(hdc, &RECT { left: s(cx), top: s(305), right: s(cx) + s(1).max(1), bottom: s(308) }, m.line_clr);
-            fill_rect_color(hdc, &RECT { left: s(lx), top: s(308), right: s(rx) + s(1).max(1), bottom: s(308) + s(1).max(1) }, m.line_clr);
+            fill_rect_color(hdc, &RECT { left: s(cx), top: s(321), right: s(cx) + s(1).max(1), bottom: s(324) }, m.line_clr);
+            fill_rect_color(hdc, &RECT { left: s(lx), top: s(324), right: s(rx) + s(1).max(1), bottom: s(324) + s(1).max(1) }, m.line_clr);
         } else {
-            fill_rect_color(hdc, &RECT { left: s(xs[i]), top: s(305), right: s(xs[i]) + s(1).max(1), bottom: s(310) }, m.line_clr);
+            fill_rect_color(hdc, &RECT { left: s(xs[i]), top: s(321), right: s(xs[i]) + s(1).max(1), bottom: s(326) }, m.line_clr);
         }
         draw_dashed_vline(xs[i], plot_top, plot_bottom, darken(m.line_clr, 0.58));
     }
@@ -1073,7 +1351,7 @@ pub fn draw_diskmark_bars(
     if let Some(rep) = report {
         let count = rep.rows.len().clamp(1, 4);
         let (row_step, bar_h, gap) = if count <= 2 { (58i32, 21i32, 3i32) } else { (31i32, 13i32, 2i32) };
-        let start_y = if count <= 2 { 318i32 } else { 313i32 };
+        let start_y = if count <= 2 { 334i32 } else { 329i32 };
         let any_data = rep.rows.iter().any(|r| r.read.is_some() || r.write.is_some()) || rep.active_step.is_some();
 
         for (i, row) in rep.rows.iter().take(4).enumerate() {
@@ -1125,7 +1403,7 @@ pub fn draw_diskmark_bars(
         }
 
         if busy && !any_data {
-            let banner = RECT { left: s(340), top: s(357), right: s(788), bottom: s(389) };
+            let banner = RECT { left: s(340), top: s(373), right: s(788), bottom: s(405) };
             draw_rounded_box(hdc, &banner, s(6), rgb(15, 23, 42), clr_read, 1);
             let sw = s(90);
             let bw = banner.right - banner.left - 4;
@@ -1152,7 +1430,7 @@ pub fn draw_diskmark_bars(
         // Empty state still displays full labeled tracks & HDD/SSD/NVMe reference grid
         let defaults = ["SEQ1M Q8T1", "SEQ1M Q1T1", "RND4K Q32T16", "RND4K Q1T1"];
         for (i, name) in defaults.iter().enumerate() {
-            let ry = 313 + (i as i32) * 31;
+            let ry = 329 + (i as i32) * 31;
             if i > 0 {
                 fill_rect_color(
                     hdc,
@@ -1171,7 +1449,7 @@ pub fn draw_diskmark_bars(
         }
         draw_rounded_box(
             hdc,
-            &RECT { left: s(350), top: s(357), right: s(778), bottom: s(389) },
+            &RECT { left: s(350), top: s(373), right: s(778), bottom: s(405) },
             s(6),
             rgb(15, 23, 42),
             rgb(51, 65, 85),
@@ -1179,7 +1457,7 @@ pub fn draw_diskmark_bars(
         );
         draw_text_in(
             hdc,
-            &RECT { left: s(356), top: s(358), right: s(772), bottom: s(388) },
+            &RECT { left: s(356), top: s(374), right: s(772), bottom: s(404) },
             if is_pl {
                 "Uruchom „▶ Start Benchmark”, aby porównać dysk z progami HDD / SSD / NVMe"
             } else {
@@ -1194,7 +1472,7 @@ pub fn draw_diskmark_bars(
     // Footer bar: scale info left + disk tier classification right
     draw_text_in(
         hdc,
-        &RECT { left: s(38), top: s(436), right: s(310), bottom: s(450) },
+        &RECT { left: s(38), top: s(452), right: s(310), bottom: s(466) },
         if is_pl {
             "0 MB/s  ·  Skala nieliniowa (x^0.45)"
         } else {
@@ -1233,7 +1511,7 @@ pub fn draw_diskmark_bars(
         };
         draw_text_in(
             hdc,
-            &RECT { left: s(320), top: s(436), right: s(plot_right), bottom: s(450) },
+            &RECT { left: s(320), top: s(452), right: s(plot_right), bottom: s(466) },
             &summary,
             font_badge,
             rgb(226, 232, 240),

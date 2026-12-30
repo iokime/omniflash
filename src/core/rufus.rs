@@ -21,6 +21,7 @@ use windows_sys::Win32::Storage::Vhd::{
 };
 
 use super::disks::{ensure_safe_target_disk, format_bytes, from_wide_nul, to_wide, volumes_on_disk};
+use super::downloader::{extract_mct_esd_to_dir, wim_image_count_via_dism};
 use super::etcher::{flash_to_targets, EtcherOptions, FlashProgress};
 use super::ext_format::format_ext_persistence;
 use super::fat32_format::{format_fat32, Fat32BootCode};
@@ -416,6 +417,14 @@ fn run_format_com(letter: &str, fs_arg: &str, label: &str, quick: bool) -> Resul
     Ok(())
 }
 
+fn is_wim_or_esd_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == b"MSWIM\0\0\0"
+}
+
 /// Write `uefi-ntfs.img` (1 MiB FAT12/16 ESP containing NTFS/exFAT UEFI drivers) onto disk offset.
 fn flash_uefi_ntfs_partition(raw: &RawDisk, offset: u64) -> Result<(), String> {
     let img = uefi_ntfs_img()?;
@@ -718,15 +727,21 @@ where
             let iso = opts
                 .iso_path
                 .clone()
-                .ok_or_else(|| "Select a Windows 10/11 ISO file first.".to_string())?;
-            on_log(format!("Mounting Windows ISO read-only: {}", iso.display()));
-            let _mounted_ps = PsMountedIso::mount(&iso)?;
-            let iso_root = _mounted_ps.mount_root.clone();
-            on_log(format!("ISO mounted at {}", iso_root.display()));
-
-            let install_wim = iso_root.join("sources").join("install.wim");
-            let wim_size = fs::metadata(&install_wim).map(|m| m.len()).unwrap_or(0);
-            let need_wim_split = opts.fs == RufusFs::Fat32 && wim_size > 4_000_000_000 && opts.split_wim_fat32;
+                .ok_or_else(|| "Select a Windows 10/11 ISO or ESD file first.".to_string())?;
+            let is_direct_esd = is_wim_or_esd_file(&iso);
+            let (_mounted_ps, iso_root_opt, need_wim_split, wim_src_opt) = if is_direct_esd {
+                on_log(format!("Detected direct Microsoft MCT ESD image: {}", iso.display()));
+                (None, None, false, None)
+            } else {
+                on_log(format!("Mounting Windows ISO read-only: {}", iso.display()));
+                let m = PsMountedIso::mount(&iso)?;
+                let root = m.mount_root.clone();
+                on_log(format!("ISO mounted at {}", root.display()));
+                let install_wim = root.join("sources").join("install.wim");
+                let wim_size = fs::metadata(&install_wim).map(|mt| mt.len()).unwrap_or(0);
+                let split = opts.fs == RufusFs::Fat32 && wim_size > 4_000_000_000 && opts.split_wim_fat32;
+                (Some(m), Some(root), split, Some(install_wim))
+            };
             let use_uefi_ntfs = opts.fs == RufusFs::Ntfs;
 
             let start_off = 1024 * 1024u64;
@@ -796,32 +811,38 @@ where
             }
 
             let dst_root = PathBuf::from(format!(r"{}\", letter));
-            let skip = if need_wim_split {
-                Some("sources/install.wim")
-            } else {
-                None
-            };
-            let total = dir_total_bytes(&iso_root, skip);
-            on_log(format!("Copying Windows ISO files ({}) to {}...", format_bytes(total), dst_root.display()));
-            copy_tree_with_progress(&iso_root, &dst_root, skip, total, "Copying Windows ISO", cancel, &mut on_progress)?;
+            if is_direct_esd {
+                extract_mct_esd_to_dir(&iso, &dst_root, cancel, &mut on_progress, &mut on_log)?;
+            } else if let Some(iso_root) = iso_root_opt {
+                let skip = if need_wim_split {
+                    Some("sources/install.wim")
+                } else {
+                    None
+                };
+                let total = dir_total_bytes(&iso_root, skip);
+                on_log(format!("Copying Windows ISO files ({}) to {}...", format_bytes(total), dst_root.display()));
+                copy_tree_with_progress(&iso_root, &dst_root, skip, total, "Copying Windows ISO", cancel, &mut on_progress)?;
 
-            if need_wim_split {
-                on_log("Splitting >4 GiB sources\\install.wim into FAT32-safe SWM chunks via DISM...".to_string());
-                let swm_dst = dst_root.join("sources").join("install.swm");
-                let out = Command::new("dism.exe")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args([
-                        "/Split-Image",
-                        &format!("/ImageFile:{}", install_wim.display()),
-                        &format!("/SWMFile:{}", swm_dst.display()),
-                        "/FileSize:3800",
-                    ])
-                    .output()
-                    .map_err(|e| format!("dism /Split-Image failed: {}", e))?;
-                if !out.status.success() {
-                    return Err(format!("DISM WIM split failed: {}", String::from_utf8_lossy(&out.stdout)));
+                if need_wim_split {
+                    if let Some(install_wim) = wim_src_opt {
+                        on_log("Splitting >4 GiB sources\\install.wim into FAT32-safe SWM chunks via DISM...".to_string());
+                        let swm_dst = dst_root.join("sources").join("install.swm");
+                        let out = Command::new("dism.exe")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args([
+                                "/Split-Image",
+                                &format!("/ImageFile:{}", install_wim.display()),
+                                &format!("/SWMFile:{}", swm_dst.display()),
+                                "/FileSize:3800",
+                            ])
+                            .output()
+                            .map_err(|e| format!("dism /Split-Image failed: {}", e))?;
+                        if !out.status.success() {
+                            return Err(format!("DISM WIM split failed: {}", String::from_utf8_lossy(&out.stdout)));
+                        }
+                        on_log("WIM split complete (install.swm / install2.swm).".to_string());
+                    }
                 }
-                on_log("WIM split complete (install.swm / install2.swm).".to_string());
             }
 
             if opts.apply_unattend {
@@ -838,18 +859,30 @@ where
             let iso = opts
                 .iso_path
                 .clone()
-                .ok_or_else(|| "Select a Windows 10/11 ISO file for Windows To Go.".to_string())?;
-            on_log("Mounting Windows ISO for Windows To Go...".to_string());
-            let _mounted_ps = PsMountedIso::mount(&iso)?;
-            let iso_root = _mounted_ps.mount_root.clone();
-            let wim = if iso_root.join("sources").join("install.wim").is_file() {
-                iso_root.join("sources").join("install.wim")
+                .ok_or_else(|| "Select a Windows 10/11 ISO or ESD file for Windows To Go.".to_string())?;
+            let is_direct_esd = is_wim_or_esd_file(&iso);
+            let (_mounted_ps, wim, idx) = if is_direct_esd {
+                let cnt = wim_image_count_via_dism(&iso).unwrap_or(0);
+                let mut i = opts.wintogo_index.max(1);
+                if cnt >= 4 && i <= 3 {
+                    i += 3;
+                }
+                on_log(format!("Using direct Microsoft ESD for Windows To Go (index {})", i));
+                (None, iso.clone(), i)
             } else {
-                iso_root.join("sources").join("install.esd")
+                on_log("Mounting Windows ISO for Windows To Go...".to_string());
+                let m = PsMountedIso::mount(&iso)?;
+                let iso_root = m.mount_root.clone();
+                let w = if iso_root.join("sources").join("install.wim").is_file() {
+                    iso_root.join("sources").join("install.wim")
+                } else {
+                    iso_root.join("sources").join("install.esd")
+                };
+                if !w.is_file() {
+                    return Err("Could not find sources\\install.wim or install.esd in ISO.".to_string());
+                }
+                (Some(m), w, opts.wintogo_index.max(1))
             };
-            if !wim.is_file() {
-                return Err("Could not find sources\\install.wim or install.esd in ISO.".to_string());
-            }
 
             let esp_off = 1024 * 1024u64;
             let esp_len = 260 * 1024 * 1024u64;
@@ -885,7 +918,6 @@ where
             let os_letter = wait_for_partition_letter(opts.disk_number, os_off, 10_000)
                 .ok_or_else(|| "Windows did not mount Windows To Go OS partition.".to_string())?;
             run_format_com(&os_letter, "NTFS", lbl, true)?;
-            let idx = opts.wintogo_index.max(1);
             on_log(format!("Applying image index {} to {} via DISM (this takes several minutes)...", idx, os_letter));
             let out = Command::new("dism.exe")
                 .creation_flags(CREATE_NO_WINDOW)

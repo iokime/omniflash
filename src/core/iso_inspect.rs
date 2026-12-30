@@ -39,14 +39,18 @@ impl IsoInspection {
         let mut lines = Vec::new();
         if polish {
             lines.push(format!("Plik: {} ({:.2} GiB)", self.volume_label.as_str(), self.file_size as f64 / (1024.0 * 1024.0 * 1024.0)));
-            lines.push(format!(
-                "System plików: {}{} | ISOHybrid: {} | El Torito BIOS: {} | UEFI: {}",
-                if self.is_iso9660 { "ISO-9660" } else { "Brak ISO-9660" },
-                if self.is_udf { " + UDF" } else { "" },
-                if self.is_isohybrid { "TAK" } else { "nie" },
-                if self.has_el_torito_bios { "TAK" } else { "nie" },
-                if self.has_el_torito_uefi { "TAK" } else { "nie" },
-            ));
+            if !self.is_iso9660 && !self.is_udf && self.windows_image_file.as_deref() == Some("Microsoft MCT ESD") {
+                lines.push("Format: Obraz Microsoft Windows ESD (MSWIM)".to_string());
+            } else {
+                lines.push(format!(
+                    "System plików: {}{} | ISOHybrid: {} | El Torito BIOS: {} | UEFI: {}",
+                    if self.is_iso9660 { "ISO-9660" } else { "Brak ISO-9660" },
+                    if self.is_udf { " + UDF" } else { "" },
+                    if self.is_isohybrid { "TAK" } else { "nie" },
+                    if self.has_el_torito_bios { "TAK" } else { "nie" },
+                    if self.has_el_torito_uefi { "TAK" } else { "nie" },
+                ));
+            }
             if self.is_windows_installer {
                 lines.push(format!(
                     "Wykryto instalator Windows ({}) | Arch: {} | Język: {} | Plik >4 GiB: {}",
@@ -75,14 +79,18 @@ impl IsoInspection {
             lines.push(format!("Zalecany tryb: {}", self.recommended_mode));
         } else {
             lines.push(format!("Label: {} ({:.2} GiB)", self.volume_label.as_str(), self.file_size as f64 / (1024.0 * 1024.0 * 1024.0)));
-            lines.push(format!(
-                "FS: {}{} | ISOHybrid: {} | El Torito BIOS: {} | UEFI: {}",
-                if self.is_iso9660 { "ISO-9660" } else { "No ISO-9660" },
-                if self.is_udf { " + UDF" } else { "" },
-                if self.is_isohybrid { "YES" } else { "no" },
-                if self.has_el_torito_bios { "YES" } else { "no" },
-                if self.has_el_torito_uefi { "YES" } else { "no" },
-            ));
+            if !self.is_iso9660 && !self.is_udf && self.windows_image_file.as_deref() == Some("Microsoft MCT ESD") {
+                lines.push("Format: Microsoft Windows ESD (MSWIM)".to_string());
+            } else {
+                lines.push(format!(
+                    "FS: {}{} | ISOHybrid: {} | El Torito BIOS: {} | UEFI: {}",
+                    if self.is_iso9660 { "ISO-9660" } else { "No ISO-9660" },
+                    if self.is_udf { " + UDF" } else { "" },
+                    if self.is_isohybrid { "YES" } else { "no" },
+                    if self.has_el_torito_bios { "YES" } else { "no" },
+                    if self.has_el_torito_uefi { "YES" } else { "no" },
+                ));
+            }
             if self.is_windows_installer {
                 lines.push(format!(
                     "Windows Installer ({}) | Arch: {} | Lang: {} | File >4 GiB: {}",
@@ -136,6 +144,25 @@ pub fn inspect_iso_reader<R: Read + Seek>(r: &mut R, file_size: u64) -> Result<I
         file_size,
         ..Default::default()
     };
+
+    // 0. Direct Microsoft MCT ESD / WIM detection (`MSWIM\0\0\0` header)
+    if file_size >= 96 {
+        if let Ok(magic) = read_at(r, 0, 8) {
+            if magic.as_slice() == b"MSWIM\0\0\0" {
+                info.volume_label = "MICROSOFT_ESD".to_string();
+                info.is_windows_installer = true;
+                info.windows_image_file = Some("Microsoft MCT ESD".to_string());
+                info.has_file_over_4gb = file_size > 4_000_000_000;
+                info.recommended_mode = "Instalator Windows (ISO / ESD)".to_string();
+                if let Ok(meta) = parse_wim_xml_at(r, 0) {
+                    info.windows_language = meta.language;
+                    info.windows_arch = meta.arch;
+                    info.editions = meta.editions;
+                }
+                return Ok(info);
+            }
+        }
+    }
 
     // 1. Check ISOHybrid MBR at LBA 0
     if file_size >= 512 {

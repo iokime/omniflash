@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, HBRUSH, HFONT, OPAQUE, PAINTSTRUCT, SRCCOPY,
+    SetTextColor, UpdateWindow, DT_LEFT, HBRUSH, HFONT, OPAQUE, PAINTSTRUCT, SRCCOPY,
     TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -46,6 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 extern "system" {
     fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
     fn IsWindowEnabled(hwnd: HWND) -> i32;
+    fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn SetFocus(hwnd: HWND) -> HWND;
 }
 
 #[link(name = "uxtheme")]
@@ -59,14 +61,15 @@ use crate::core::diskmark::{
     DataFill, DiskMarkConfig, DiskMarkReport,
 };
 use crate::core::downloader::{
-    catalog_direct_entry, curated_iso_catalog, download_url_to_file, resolve_catalog_entry,
-    resolve_windows_iso_url_via_fido, suggest_filename_from_url,
+    catalog_direct_entry, convert_mct_esd_to_bootable_iso, curated_iso_catalog,
+    download_url_to_file, download_url_to_file_checked, resolve_catalog_entry,
+    resolve_microsoft_windows_media, suggest_filename_from_url,
 };
 use crate::core::etcher::{backup_disk_to_file, flash_to_targets, EtcherOptions, FlashProgress};
 use crate::core::iso_inspect::inspect_iso_file;
 use crate::core::rufus::{execute_rufus_job, RufusFs, RufusMode, RufusOptions};
 use crate::core::smart::{query_disk_smart, DiskSmartReport};
-use crate::core::stream_source::ImageSource;
+use crate::core::stream_source::{probe_url_requires_auth, ImageSource};
 use crate::core::tools::{compute_file_hashes, scan_bad_blocks, wipe_and_restore_drive, MultiHashResult};
 use crate::core::unattend::{generate_autounattend_xml, UnattendOptions};
 use crate::core::ventoy::{
@@ -79,11 +82,11 @@ use crate::i18n::{t, Lang};
 use crate::payloads::{ventoy_version, APP_VERSION};
 use theme::{
     draw_diag_subtab, draw_diskmark_bars, draw_nav_tab, draw_operations_dock, draw_owner_button,
-    draw_progress_bar, draw_rounded_box, draw_smart_summary_strip, draw_step_card, draw_text_in,
-    fill_rect_color, lighten, rgb, scale_px, ProgressVisual, CLR_BADGE_USB, CLR_BORDER,
-    CLR_CANVAS, CLR_CARD_BG, CLR_DOCK_BG, CLR_DOCK_METRICS, CLR_ERROR, CLR_HEADER_BG,
-    CLR_HEADER_MUTED, CLR_HWBAR_BG, CLR_SUCCESS, CLR_TERM_BG, CLR_TERM_TEXT, CLR_TEXT,
-    CLR_TEXT_MUTED, CLR_WARNING, CLR_WHITE, TAB_ACCENTS,
+    draw_progress_bar, draw_smart_dashboard, draw_step_card, draw_target_drive_frame,
+    draw_text_in, fill_rect_color, lighten, rgb, scale_px, ProgressVisual, CLR_CANVAS,
+    CLR_CARD_BG, CLR_DOCK_BG, CLR_DOCK_METRICS, CLR_ERROR, CLR_HEADER_BG, CLR_HEADER_MUTED,
+    CLR_SUCCESS, CLR_TERM_BG, CLR_TERM_TEXT, CLR_TEXT, CLR_TEXT_MUTED, CLR_WARNING, CLR_WHITE,
+    TAB_ACCENTS,
 };
 
 // Control style constants (typed u32 to avoid windows-sys 0.59 i32/u32 mismatches)
@@ -107,11 +110,12 @@ const LBN_DBLCLK: u16 = 2;
 const CBN_SELCHANGE: u16 = 1;
 const EN_CHANGE: u16 = 0x0300;
 
+const TOP_SHIFT: i32 = 16;
 const CLIENT_W: i32 = 1020;
-const CLIENT_H: i32 = 738;
-const DOCK_ZONE_Y: i32 = 524;
+const CLIENT_H: i32 = 754;
+const DOCK_ZONE_Y: i32 = 540;
 const PROG_X: i32 = 26;
-const PROG_Y: i32 = 602;
+const PROG_Y: i32 = 618;
 const PROG_W: i32 = 968;
 const PROG_H: i32 = 20;
 
@@ -145,7 +149,6 @@ const ID_ETCHER_AUTH_USER: isize = 203;
 const ID_ETCHER_AUTH_PASS: isize = 204;
 const ID_ETCHER_CHK_VERIFY: isize = 205;
 const ID_ETCHER_CHK_EJECT: isize = 206;
-const ID_ETCHER_CHK_MULTI: isize = 207;
 const ID_ETCHER_BTN_FLASH: isize = 208;
 const ID_ETCHER_BTN_FLASH_URL: isize = 209;
 const ID_ETCHER_BTN_CLONE: isize = 210;
@@ -248,7 +251,6 @@ const ID_SMART_COMBO_DISK: isize = 720;
 const ID_SMART_BTN_REFRESH: isize = 721;
 const ID_SMART_BTN_COPY: isize = 722;
 const ID_SMART_BTN_SAVE: isize = 723;
-const ID_SMART_EDIT_TABLE: isize = 724;
 
 const ID_MARK_COMBO_VOL: isize = 730;
 const ID_MARK_COMBO_PROFILE: isize = 731;
@@ -285,7 +287,15 @@ enum WorkerMsg {
         url: String,
         filename: String,
         sha256: Option<String>,
+        sha1: Option<String>,
         status: String,
+    },
+    UrlAuthProbeResult {
+        url: String,
+        disk_number: u32,
+        verify: bool,
+        eject: bool,
+        requires_auth: bool,
     },
     DownloadedIso(PathBuf),
     RefreshVentoyList,
@@ -327,8 +337,11 @@ struct AppState {
     anim_tick: u32,
     log_lines: Vec<String>,
     // Reactive state
+    etcher_auth_visible: bool,
+    pending_url_flash: Option<(String, u32, bool, bool)>,
     dl_suggested_filename: Option<String>,
     dl_expected_sha256: Option<String>,
+    dl_expected_sha1: Option<String>,
     last_hash: Option<MultiHashResult>,
     suppress_auto_open: bool,
     // Key HWNDs
@@ -541,7 +554,7 @@ fn invalidate_busy_animation(state: &AppState) {
         left: 0,
         top: s(state.dpi, DOCK_ZONE_Y),
         right: s(state.dpi, 736),
-        bottom: s(state.dpi, 570),
+        bottom: s(state.dpi, 586),
     };
     let prog_rc = RECT {
         left: s(state.dpi, PROG_X),
@@ -555,9 +568,9 @@ fn invalidate_busy_animation(state: &AppState) {
         if state.active_tab == 5 && state.diag_subtab == 1 {
             let graph_rc = RECT {
                 left: s(state.dpi, 28),
-                top: s(state.dpi, 284),
+                top: s(state.dpi, 300),
                 right: s(state.dpi, 992),
-                bottom: s(state.dpi, 452),
+                bottom: s(state.dpi, 468),
             };
             InvalidateRect(state.hwnd, &graph_rc, 0);
         }
@@ -821,6 +834,33 @@ fn switch_diag_subtab(state: &mut AppState, sub_idx: usize) {
     unsafe { InvalidateRect(state.hwnd, null(), 0) };
 }
 
+fn layout_etcher_url_row(hwnd: HWND, dpi: u32, show_auth: bool, tab_is_etcher: bool) {
+    let url_edit = dlg(hwnd, ID_ETCHER_URL);
+    if url_edit.is_null() {
+        return;
+    }
+    let y = 234 + TOP_SHIFT;
+    let url_w = if show_auth { 540 } else { 914 };
+    unsafe {
+        SetWindowPos(
+            url_edit,
+            null_mut(),
+            s(dpi, 78),
+            s(dpi, y),
+            s(dpi, url_w),
+            s(dpi, 25),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let cmd = if tab_is_etcher && show_auth { SW_SHOW } else { SW_HIDE };
+        for cid in [292, ID_ETCHER_AUTH_USER, 293, ID_ETCHER_AUTH_PASS] {
+            let c = dlg(hwnd, cid);
+            if !c.is_null() {
+                ShowWindow(c, cmd);
+            }
+        }
+    }
+}
+
 fn switch_tab(state: &mut AppState, idx: usize) {
     state.active_tab = idx.min(5);
     for (ti, ctrls) in state.tab_controls.iter().enumerate() {
@@ -829,6 +869,7 @@ fn switch_tab(state: &mut AppState, idx: usize) {
             unsafe { ShowWindow(c, cmd) };
         }
     }
+    layout_etcher_url_row(state.hwnd, state.dpi, state.etcher_auth_visible, state.active_tab == 0);
     switch_diag_subtab(state, state.diag_subtab);
     // Redraw all nav tab buttons and canvas area
     for i in 0..6 {
@@ -875,26 +916,19 @@ fn load_selected_smart_report(state: &mut AppState) {
     let idx = combo_cur_sel(combo);
     if idx < 0 || (idx as usize) >= state.smart_disks.len() {
         state.smart_report = None;
-        set_text(
-            dlg(state.hwnd, ID_SMART_EDIT_TABLE),
-            t(state.lang, "Nie wykryto dysków fizycznych.", "No physical disks detected."),
-        );
+        unsafe { InvalidateRect(state.hwnd, null(), 0) };
         return;
     }
     let disk = state.smart_disks[idx as usize].clone();
     let rep = query_disk_smart(&disk, state.lang.is_pl());
-    set_text(
-        dlg(state.hwnd, ID_SMART_EDIT_TABLE),
-        &rep.format_table_text(state.lang.is_pl()),
-    );
     state.smart_report = Some(rep);
-    let summary_rc = RECT {
-        left: s(state.dpi, 24),
-        top: s(state.dpi, 254),
-        right: s(state.dpi, 996),
-        bottom: s(state.dpi, 328),
+    let card_rc = RECT {
+        left: s(state.dpi, 14),
+        top: s(state.dpi, 182 + TOP_SHIFT),
+        right: s(state.dpi, 1006),
+        bottom: s(state.dpi, 510 + TOP_SHIFT),
     };
-    unsafe { InvalidateRect(state.hwnd, &summary_rc, 0) };
+    unsafe { InvalidateRect(state.hwnd, &card_rc, 0) };
 }
 
 fn refresh_mark_volumes_ui(state: &mut AppState) {
@@ -1135,12 +1169,17 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     let font_badge = make_font(8, 700, "Segoe UI");
     let font_sub = make_font(8, 400, "Segoe UI");
     let font_mono = make_font(9, 400, "Consolas");
-    let hwbar_brush = unsafe { CreateSolidBrush(CLR_HWBAR_BG) };
+    let hwbar_brush = unsafe { CreateSolidBrush(rgb(240, 249, 255)) };
     let card_brush = unsafe { CreateSolidBrush(CLR_CARD_BG) };
     let dock_brush = unsafe { CreateSolidBrush(CLR_DOCK_BG) };
     let term_brush = unsafe { CreateSolidBrush(CLR_TERM_BG) };
 
-    // Header pills (owner-drawn)
+    // Wrapper shifting every Y coordinate below the top header bar by TOP_SHIFT
+    let mks = |class: &str, text: &str, style: u32, ex_style: u32, x: i32, y: i32, w: i32, h: i32, id: isize, font: HFONT| -> HWND {
+        mk_ctrl(hwnd, class, text, style, ex_style, x, y + TOP_SHIFT, w, h, id, font, dpi)
+    };
+
+    // Header pills (owner-drawn — stay in y=0..50 header)
     mk_ctrl(
         hwnd,
         "BUTTON",
@@ -1174,16 +1213,15 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         dpi,
     );
 
-    // Hardware target bar
-    let combo_disk = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_VISIBLE, 0, 112, 60, 588, 260, ID_COMBO_DISK, font_ui, dpi);
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 708, 60, 76, 26, ID_BTN_REFRESH, font_ui, dpi);
-    let chk_usb_hdd = mk_ctrl(hwnd, "BUTTON", t(lang, "Dyski zewnętrzne", "External disks"), BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE, 0, 794, 62, 134, 22, ID_CHK_USB_HDD, font_ui, dpi);
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Wysuń", "Eject"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 936, 60, 70, 26, ID_BTN_EJECT, font_ui, dpi);
+    // Framed target drive bar controls (inside box x=14..1006, y=56..114)
+    let combo_disk = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_VISIBLE, 0, 26, 81, 668, 260, ID_COMBO_DISK, font_ui, dpi);
+    mk_ctrl(hwnd, "BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 702, 81, 76, 26, ID_BTN_REFRESH, font_ui, dpi);
+    let chk_usb_hdd = mk_ctrl(hwnd, "BUTTON", t(lang, "Dyski zewnętrzne", "External disks"), BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE, 0, 786, 83, 132, 22, ID_CHK_USB_HDD, font_ui, dpi);
+    mk_ctrl(hwnd, "BUTTON", t(lang, "Wysuń", "Eject"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 926, 81, 68, 26, ID_BTN_EJECT, font_ui, dpi);
 
     // 6 owner-drawn navigation tabs spanning x=14..1006
     for i in 0..6 {
-        mk_ctrl(
-            hwnd,
+        mks(
             "BUTTON",
             tab_label(lang, i),
             BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE,
@@ -1194,17 +1232,15 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
             36,
             ID_NAV_TAB_0 + i as isize,
             font_bold,
-            dpi,
         );
     }
 
     // Bottom Execution Dock controls
-    mk_ctrl(hwnd, "BUTTON", t(lang, "■ Anuluj", "■ Cancel"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 740, 539, 86, 26, ID_BTN_CANCEL, font_bold, dpi);
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj log", "Copy log"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 832, 539, 90, 26, ID_BTN_COPY_LOG, font_ui, dpi);
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Wyczyść", "Clear"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 928, 539, 66, 26, ID_BTN_CLEAR_LOG, font_ui, dpi);
+    mks("BUTTON", t(lang, "■ Anuluj", "■ Cancel"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 740, 539, 86, 26, ID_BTN_CANCEL, font_bold);
+    mks("BUTTON", t(lang, "Kopiuj log", "Copy log"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 832, 539, 90, 26, ID_BTN_COPY_LOG, font_ui);
+    mks("BUTTON", t(lang, "Wyczyść", "Clear"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 928, 539, 66, 26, ID_BTN_CLEAR_LOG, font_ui);
 
-    let lbl_status = mk_ctrl(
-        hwnd,
+    let lbl_status = mks(
         "STATIC",
         t(lang, "Gotowy", "Ready"),
         WS_VISIBLE,
@@ -1215,10 +1251,8 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         22,
         ID_LBL_STATUS,
         font_bold,
-        dpi,
     );
-    let lbl_metrics = mk_ctrl(
-        hwnd,
+    let lbl_metrics = mks(
         "STATIC",
         "",
         WS_VISIBLE | 0x0002, // SS_RIGHT
@@ -1229,11 +1263,9 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         22,
         ID_LBL_METRICS,
         font_mono,
-        dpi,
     );
 
-    let edit_log = mk_ctrl(
-        hwnd,
+    let edit_log = mks(
         "EDIT",
         "",
         WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
@@ -1244,7 +1276,6 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         82,
         ID_EDIT_LOG,
         font_mono,
-        dpi,
     );
     unsafe {
         let dark_theme = to_wide("DarkMode_Explorer");
@@ -1255,92 +1286,92 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     let add = |tc: &mut [Vec<HWND>; 6], ti: usize, h: HWND| tc[ti].push(h);
 
     // ── TAB 0: OBRAZ -> USB (Etcher) ──
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "STATIC", t(lang, "Plik:", "File:"), 0, 0, 28, 200, 44, 22, 290, font_bold, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 78, 198, 794, 25, ID_ETCHER_SRC, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Przeglądaj…", "Browse…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 880, 198, 112, 25, ID_ETCHER_BROWSE, font_ui, dpi));
+    add(&mut tab_controls, 0, mks("STATIC", t(lang, "Plik:", "File:"), 0, 0, 28, 200, 44, 22, 290, font_bold));
+    add(&mut tab_controls, 0, mks("EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 78, 198, 794, 25, ID_ETCHER_SRC, font_ui));
+    add(&mut tab_controls, 0, mks("BUTTON", t(lang, "Przeglądaj…", "Browse…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 880, 198, 112, 25, ID_ETCHER_BROWSE, font_ui));
 
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "STATIC", "URL:", 0, 0, 28, 236, 44, 22, 291, font_bold, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 78, 234, 540, 25, ID_ETCHER_URL, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "STATIC", t(lang, "Login:", "User:"), 0, 0, 628, 236, 44, 22, 292, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 676, 234, 128, 25, ID_ETCHER_AUTH_USER, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "STATIC", t(lang, "Hasło:", "Pass:"), 0, 0, 814, 236, 46, 22, 293, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 864, 234, 128, 25, ID_ETCHER_AUTH_PASS, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "STATIC", t(lang, "Obsługiwane formaty: .iso, .img, .raw, .bin, .gz, .xz, .lzma, .bz2, .zst, .zip", "Supported: .iso, .img, .raw, .bin, .gz, .xz, .lzma, .bz2, .zst, .zip"), 0, 0, 78, 266, 700, 18, ID_ETCHER_INFO, font_sub, dpi));
+    add(&mut tab_controls, 0, mks("STATIC", "URL:", 0, 0, 28, 236, 44, 22, 291, font_bold));
+    add(&mut tab_controls, 0, mks("EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 78, 234, 914, 25, ID_ETCHER_URL, font_ui));
+    // Auth controls stay hidden until server requires HTTP 401/407 after probe
+    add(&mut tab_controls, 0, mks("STATIC", t(lang, "Login:", "User:"), 0, 0, 628, 236, 44, 22, 292, font_ui));
+    add(&mut tab_controls, 0, mks("EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 676, 234, 128, 25, ID_ETCHER_AUTH_USER, font_ui));
+    add(&mut tab_controls, 0, mks("STATIC", t(lang, "Hasło:", "Pass:"), 0, 0, 814, 236, 46, 22, 293, font_ui));
+    add(&mut tab_controls, 0, mks("EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 864, 234, 128, 25, ID_ETCHER_AUTH_PASS, font_ui));
+    add(&mut tab_controls, 0, mks("STATIC", t(lang, "Formaty: .iso, .img, .raw, .bin, .gz, .xz, .lzma, .bz2, .zst, .zip", "Formats: .iso, .img, .raw, .bin, .gz, .xz, .lzma, .bz2, .zst, .zip"), 0, 0, 78, 266, 780, 18, ID_ETCHER_INFO, font_sub));
 
-    let cv = mk_ctrl(hwnd, "BUTTON", t(lang, "Weryfikuj zapis (SHA-256)", "Verify after write (SHA-256)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 354, 200, 22, ID_ETCHER_CHK_VERIFY, font_ui, dpi);
+    let cv = mks("BUTTON", t(lang, "Weryfikuj zapis (SHA-256)", "Verify after write (SHA-256)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 354, 210, 22, ID_ETCHER_CHK_VERIFY, font_ui);
     set_checked(cv, true);
     add(&mut tab_controls, 0, cv);
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Wysuń po zapisie", "Eject when done"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 236, 354, 146, 22, ID_ETCHER_CHK_EJECT, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Zapisz na wszystkie USB", "Write to all USB drives"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 390, 354, 186, 22, ID_ETCHER_CHK_MULTI, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Zapisz obraz na USB", "Flash image to USB"), BS_OWNERDRAW | WS_TABSTOP, 0, 594, 348, 232, 34, ID_ETCHER_BTN_FLASH, font_bold, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Zapisz z URL", "Flash from URL"), BS_OWNERDRAW | WS_TABSTOP, 0, 834, 348, 158, 34, ID_ETCHER_BTN_FLASH_URL, font_bold, dpi));
+    add(&mut tab_controls, 0, mks("BUTTON", t(lang, "Wysuń po zapisie", "Eject when done"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 248, 354, 160, 22, ID_ETCHER_CHK_EJECT, font_ui));
+    add(&mut tab_controls, 0, mks("BUTTON", t(lang, "Zapisz obraz na USB", "Flash image to USB"), BS_OWNERDRAW | WS_TABSTOP, 0, 594, 348, 232, 34, ID_ETCHER_BTN_FLASH, font_bold));
+    add(&mut tab_controls, 0, mks("BUTTON", t(lang, "Zapisz z URL", "Flash from URL"), BS_OWNERDRAW | WS_TABSTOP, 0, 834, 348, 158, 34, ID_ETCHER_BTN_FLASH_URL, font_bold));
 
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "STATIC", t(lang, "Dysk źródłowy:", "Source drive:"), 0, 0, 28, 460, 100, 22, 294, font_bold, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 134, 456, 468, 200, ID_ETCHER_SRC_DISK, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Klonuj na dysk docelowy", "Clone to target drive"), BS_PUSHBUTTON | WS_TABSTOP, 0, 612, 454, 188, 30, ID_ETCHER_BTN_CLONE, font_ui, dpi));
-    add(&mut tab_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Zapisz kopię (.img.gz)", "Backup (.img.gz)"), BS_PUSHBUTTON | WS_TABSTOP, 0, 808, 454, 184, 30, ID_ETCHER_BTN_BACKUP, font_ui, dpi));
+    add(&mut tab_controls, 0, mks("STATIC", t(lang, "Dysk źródłowy:", "Source drive:"), 0, 0, 28, 460, 100, 22, 294, font_bold));
+    add(&mut tab_controls, 0, mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 134, 456, 468, 200, ID_ETCHER_SRC_DISK, font_ui));
+    add(&mut tab_controls, 0, mks("BUTTON", t(lang, "Klonuj na dysk docelowy", "Clone to target drive"), BS_PUSHBUTTON | WS_TABSTOP, 0, 612, 454, 188, 30, ID_ETCHER_BTN_CLONE, font_ui));
+    add(&mut tab_controls, 0, mks("BUTTON", t(lang, "Zapisz kopię (.img.gz)", "Backup (.img.gz)"), BS_PUSHBUTTON | WS_TABSTOP, 0, 808, 454, 184, 30, ID_ETCHER_BTN_BACKUP, font_ui));
 
     // ── TAB 1: MULTI-BOOT (Ventoy) ──
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "System plików:", "Filesystem:"), 0, 0, 28, 200, 96, 20, 391, font_ui, dpi));
-    let vfs = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 126, 196, 92, 140, ID_VTOY_COMBO_FS, font_ui, dpi);
+    add(&mut tab_controls, 1, mks("STATIC", t(lang, "System plików:", "Filesystem:"), 0, 0, 28, 200, 96, 20, 391, font_ui));
+    let vfs = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 126, 196, 92, 140, ID_VTOY_COMBO_FS, font_ui);
     for f in ["exFAT", "NTFS", "FAT32", "UDF"] { combo_add(vfs, f); }
     unsafe { SendMessageW(vfs, CB_SETCURSEL, 0, 0) };
     add(&mut tab_controls, 1, vfs);
 
-    let vgpt = mk_ctrl(hwnd, "BUTTON", "GPT (UEFI)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 232, 198, 92, 22, ID_VTOY_CHK_GPT, font_ui, dpi);
+    let vgpt = mks("BUTTON", "GPT (UEFI)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 232, 198, 92, 22, ID_VTOY_CHK_GPT, font_ui);
     set_checked(vgpt, true);
     add(&mut tab_controls, 1, vgpt);
-    let vsb = mk_ctrl(hwnd, "BUTTON", "Secure Boot", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 330, 198, 100, 22, ID_VTOY_CHK_SB, font_ui, dpi);
+    let vsb = mks("BUTTON", "Secure Boot", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 330, 198, 100, 22, ID_VTOY_CHK_SB, font_ui);
     set_checked(vsb, true);
     add(&mut tab_controls, 1, vsb);
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Dyski nie-USB", "Non-USB disks"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 438, 198, 118, 22, ID_VTOY_CHK_NOUSB, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Rezerwa MB:", "Reserve MB:"), 0, 0, 566, 200, 82, 20, 392, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "EDIT", "0", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 650, 196, 62, 24, ID_VTOY_EDIT_RESERVE, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Etykieta:", "Label:"), 0, 0, 724, 200, 60, 20, 393, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "EDIT", "Ventoy", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 786, 196, 100, 24, ID_VTOY_EDIT_LABEL, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "STATIC", "", 0, 0, 836, 238, 158, 20, ID_VTOY_STATUS, font_sub, dpi));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Dyski nie-USB", "Non-USB disks"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 438, 198, 118, 22, ID_VTOY_CHK_NOUSB, font_ui));
+    add(&mut tab_controls, 1, mks("STATIC", t(lang, "Rezerwa MB:", "Reserve MB:"), 0, 0, 566, 200, 82, 20, 392, font_ui));
+    add(&mut tab_controls, 1, mks("EDIT", "0", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 650, 196, 62, 24, ID_VTOY_EDIT_RESERVE, font_ui));
+    add(&mut tab_controls, 1, mks("STATIC", t(lang, "Etykieta:", "Label:"), 0, 0, 724, 200, 60, 20, 393, font_ui));
+    add(&mut tab_controls, 1, mks("EDIT", "Ventoy", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 786, 196, 100, 24, ID_VTOY_EDIT_LABEL, font_ui));
+    add(&mut tab_controls, 1, mks("STATIC", "", 0, 0, 836, 238, 158, 20, ID_VTOY_STATUS, font_sub));
 
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Zainstaluj Ventoy", "Install Ventoy"), BS_OWNERDRAW | WS_TABSTOP, 0, 28, 232, 182, 30, ID_VTOY_BTN_INSTALL, font_bold, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Aktualizuj (zachowaj ISO)", "Update (keep ISOs)"), BS_PUSHBUTTON | WS_TABSTOP, 0, 218, 232, 192, 30, ID_VTOY_BTN_UPDATE, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Instaluj bez formatowania", "Non-destructive install"), BS_PUSHBUTTON | WS_TABSTOP, 0, 418, 232, 196, 30, ID_VTOY_BTN_NONDEST, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Sprawdź aktualizację Ventoy", "Check Ventoy update"), BS_PUSHBUTTON | WS_TABSTOP, 0, 622, 232, 206, 30, ID_VTOY_BTN_CHECK_UPD, font_ui, dpi));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Zainstaluj Ventoy", "Install Ventoy"), BS_OWNERDRAW | WS_TABSTOP, 0, 28, 232, 182, 30, ID_VTOY_BTN_INSTALL, font_bold));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Aktualizuj (zachowaj ISO)", "Update (keep ISOs)"), BS_PUSHBUTTON | WS_TABSTOP, 0, 218, 232, 192, 30, ID_VTOY_BTN_UPDATE, font_ui));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Instaluj bez formatowania", "Non-destructive install"), BS_PUSHBUTTON | WS_TABSTOP, 0, 418, 232, 196, 30, ID_VTOY_BTN_NONDEST, font_ui));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Sprawdź aktualizację Ventoy", "Check Ventoy update"), BS_PUSHBUTTON | WS_TABSTOP, 0, 622, 232, 206, 30, ID_VTOY_BTN_CHECK_UPD, font_ui));
 
     // Card 2: ISO list + persistence
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "LISTBOX", "", LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 328, 520, 106, ID_VTOY_LIST_ISO, font_mono, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "+ Dodaj ISO", "+ Add ISO"), BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 442, 104, 26, ID_VTOY_BTN_ADD_ISO, font_bold, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Usuń", "Delete"), BS_PUSHBUTTON | WS_TABSTOP, 0, 136, 442, 70, 26, ID_VTOY_BTN_DEL_ISO, font_ui, dpi));
-    let p_sz = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 214, 442, 82, 120, ID_VTOY_PERS_SIZE, font_ui, dpi);
+    add(&mut tab_controls, 1, mks("LISTBOX", "", LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 328, 520, 106, ID_VTOY_LIST_ISO, font_mono));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "+ Dodaj ISO", "+ Add ISO"), BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 442, 104, 26, ID_VTOY_BTN_ADD_ISO, font_bold));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Usuń", "Delete"), BS_PUSHBUTTON | WS_TABSTOP, 0, 136, 442, 70, 26, ID_VTOY_BTN_DEL_ISO, font_ui));
+    let p_sz = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 214, 442, 82, 120, ID_VTOY_PERS_SIZE, font_ui);
     for sz in ["512 MB", "1 GB", "2 GB", "4 GB"] { combo_add(p_sz, sz); }
     unsafe { SendMessageW(p_sz, CB_SETCURSEL, 1, 0) };
     add(&mut tab_controls, 1, p_sz);
-    let p_ty = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 300, 442, 146, 120, ID_VTOY_PERS_TYPE, font_ui, dpi);
+    let p_ty = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 300, 442, 146, 120, ID_VTOY_PERS_TYPE, font_ui);
     combo_add(p_ty, "Debian/Kali (persistence)");
     combo_add(p_ty, "Ubuntu/Mint (casper-rw)");
     unsafe { SendMessageW(p_ty, CB_SETCURSEL, 0, 0) };
     add(&mut tab_controls, 1, p_ty);
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "+ Plik .dat", "+ .dat file"), BS_PUSHBUTTON | WS_TABSTOP, 0, 452, 442, 96, 26, ID_VTOY_BTN_NEW_DAT, font_ui, dpi));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "+ Plik .dat", "+ .dat file"), BS_PUSHBUTTON | WS_TABSTOP, 0, 452, 442, 96, 26, ID_VTOY_BTN_NEW_DAT, font_ui));
 
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Dodatkowe narzędzia Ventoy:", "Extra Ventoy tools:"), 0, 0, 28, 478, 174, 20, 396, font_sub, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", "VentoyPlugson", BS_PUSHBUTTON | WS_TABSTOP, 0, 208, 475, 114, 24, ID_VTOY_BTN_PLUGSON, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", "VentoyVlnk", BS_PUSHBUTTON | WS_TABSTOP, 0, 328, 475, 100, 24, ID_VTOY_BTN_VLNK, font_ui, dpi));
+    add(&mut tab_controls, 1, mks("STATIC", t(lang, "Dodatkowe narzędzia Ventoy:", "Extra Ventoy tools:"), 0, 0, 28, 478, 174, 20, 396, font_sub));
+    add(&mut tab_controls, 1, mks("BUTTON", "VentoyPlugson", BS_PUSHBUTTON | WS_TABSTOP, 0, 208, 475, 114, 24, ID_VTOY_BTN_PLUGSON, font_ui));
+    add(&mut tab_controls, 1, mks("BUTTON", "VentoyVlnk", BS_PUSHBUTTON | WS_TABSTOP, 0, 328, 475, 100, 24, ID_VTOY_BTN_VLNK, font_ui));
 
     // Card 3: ventoy.json options
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Omiń wymagania Windows 11 (TPM / Secure Boot / RAM)", "Bypass Windows 11 checks (TPM / Secure Boot / RAM)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 586, 330, 404, 24, ID_VTOY_CHK_WIN11, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Omiń konto Microsoft w Windows 11 (konto lokalne)", "Bypass Windows 11 Microsoft account requirement"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 586, 358, 404, 24, ID_VTOY_CHK_NRO, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Zezwól na dostęp do partycji ISO w Linux", "Allow mounting ISO partition inside Linux"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 586, 386, 404, 24, ID_VTOY_CHK_REMOUNT, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Ukryj pliki systemowe macOS (._*)", "Hide macOS metadata files (._*)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 586, 414, 404, 24, ID_VTOY_CHK_DOTUND, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Zapisz ustawienia", "Save settings"), BS_OWNERDRAW | WS_TABSTOP, 0, 586, 446, 178, 30, ID_VTOY_BTN_SAVE_JSON, font_bold, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Dołącz autounattend.xml", "Attach autounattend.xml"), BS_PUSHBUTTON | WS_TABSTOP, 0, 772, 446, 220, 30, ID_VTOY_BTN_BIND_XML, font_ui, dpi));
-    add(&mut tab_controls, 1, mk_ctrl(hwnd, "STATIC", "", 0, 0, 586, 482, 404, 18, ID_VTOY_JSON_STATUS, font_sub, dpi));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Omiń wymagania Windows 11 (TPM / Secure Boot / RAM)", "Bypass Windows 11 checks (TPM / Secure Boot / RAM)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 586, 330, 404, 24, ID_VTOY_CHK_WIN11, font_ui));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Omiń konto Microsoft w Windows 11 (konto lokalne)", "Bypass Windows 11 Microsoft account requirement"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 586, 358, 404, 24, ID_VTOY_CHK_NRO, font_ui));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Zezwól na dostęp do partycji ISO w Linux", "Allow mounting ISO partition inside Linux"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 586, 386, 404, 24, ID_VTOY_CHK_REMOUNT, font_ui));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Ukryj pliki systemowe macOS (._*)", "Hide macOS metadata files (._*)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 586, 414, 404, 24, ID_VTOY_CHK_DOTUND, font_ui));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Zapisz ustawienia", "Save settings"), BS_OWNERDRAW | WS_TABSTOP, 0, 586, 446, 178, 30, ID_VTOY_BTN_SAVE_JSON, font_bold));
+    add(&mut tab_controls, 1, mks("BUTTON", t(lang, "Dołącz autounattend.xml", "Attach autounattend.xml"), BS_PUSHBUTTON | WS_TABSTOP, 0, 772, 446, 220, 30, ID_VTOY_BTN_BIND_XML, font_ui));
+    add(&mut tab_controls, 1, mks("STATIC", "", 0, 0, 586, 482, 404, 18, ID_VTOY_JSON_STATUS, font_sub));
 
     // ── TAB 2: INSTALATOR OS (Rufus) ──
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 196, 756, 25, ID_RUFUS_ISO, font_ui, dpi));
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Przeglądaj…", "Browse…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 792, 196, 102, 25, ID_RUFUS_BROWSE, font_ui, dpi));
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Analizuj", "Inspect"), BS_PUSHBUTTON | WS_TABSTOP, 0, 900, 196, 92, 25, ID_RUFUS_BTN_INSPECT, font_ui, dpi));
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Brak wybranego pliku ISO — kliknij „Przeglądaj…”.", "No ISO selected — click 'Browse…'."), 0, 0, 28, 226, 964, 24, ID_RUFUS_INFO, font_sub, dpi));
+    add(&mut tab_controls, 2, mks("EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 196, 756, 25, ID_RUFUS_ISO, font_ui));
+    add(&mut tab_controls, 2, mks("BUTTON", t(lang, "Przeglądaj…", "Browse…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 792, 196, 102, 25, ID_RUFUS_BROWSE, font_ui));
+    add(&mut tab_controls, 2, mks("BUTTON", t(lang, "Analizuj", "Inspect"), BS_PUSHBUTTON | WS_TABSTOP, 0, 900, 196, 92, 25, ID_RUFUS_BTN_INSPECT, font_ui));
+    add(&mut tab_controls, 2, mks("STATIC", t(lang, "Brak wybranego pliku ISO — kliknij „Przeglądaj…”.", "No ISO selected — click 'Browse…'."), 0, 0, 28, 226, 964, 24, ID_RUFUS_INFO, font_sub));
 
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Tryb:", "Mode:"), 0, 0, 28, 304, 60, 18, 491, font_bold, dpi));
-    let rmode = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 28, 322, 340, 240, ID_RUFUS_MODE, font_ui, dpi);
+    add(&mut tab_controls, 2, mks("STATIC", t(lang, "Tryb:", "Mode:"), 0, 0, 28, 304, 60, 18, 491, font_bold));
+    let rmode = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 28, 322, 340, 240, ID_RUFUS_MODE, font_ui);
     let modes: &[&str] = if lang.is_pl() {
         &[
             "Instalator Windows (ISO)",
@@ -1374,97 +1405,96 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     unsafe { SendMessageW(rmode, CB_SETCURSEL, 0, 0) };
     add(&mut tab_controls, 2, rmode);
 
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Schemat:", "Scheme:"), 0, 0, 380, 304, 80, 18, 492, font_bold, dpi));
-    let rpart = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 380, 322, 118, 120, ID_RUFUS_PART, font_ui, dpi);
+    add(&mut tab_controls, 2, mks("STATIC", t(lang, "Schemat:", "Scheme:"), 0, 0, 380, 304, 80, 18, 492, font_bold));
+    let rpart = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 380, 322, 118, 120, ID_RUFUS_PART, font_ui);
     combo_add(rpart, "GPT (UEFI)");
     combo_add(rpart, "MBR (BIOS)");
     unsafe { SendMessageW(rpart, CB_SETCURSEL, 0, 0) };
     add(&mut tab_controls, 2, rpart);
 
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "System plików:", "Filesystem:"), 0, 0, 508, 304, 100, 18, 493, font_bold, dpi));
-    let rfs = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 508, 322, 134, 120, ID_RUFUS_FS, font_ui, dpi);
+    add(&mut tab_controls, 2, mks("STATIC", t(lang, "System plików:", "Filesystem:"), 0, 0, 508, 304, 100, 18, 493, font_bold));
+    let rfs = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 508, 322, 134, 120, ID_RUFUS_FS, font_ui);
     combo_add(rfs, "NTFS");
     combo_add(rfs, "FAT32 (>32 GB)");
     combo_add(rfs, "exFAT");
     unsafe { SendMessageW(rfs, CB_SETCURSEL, 0, 0) };
     add(&mut tab_controls, 2, rfs);
 
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Etykieta:", "Label:"), 0, 0, 652, 304, 90, 18, 494, font_bold, dpi));
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "EDIT", "OMNIFLASH", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 652, 322, 146, 25, ID_RUFUS_LABEL, font_ui, dpi));
+    add(&mut tab_controls, 2, mks("STATIC", t(lang, "Etykieta:", "Label:"), 0, 0, 652, 304, 90, 18, 494, font_bold));
+    add(&mut tab_controls, 2, mks("EDIT", "OMNIFLASH", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 652, 322, 146, 25, ID_RUFUS_LABEL, font_ui));
 
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Trwałość MB:", "Persist MB:"), 0, 0, 808, 304, 96, 18, 495, font_bold, dpi));
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "EDIT", "0", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 808, 322, 92, 25, ID_RUFUS_PERS_MB, font_ui, dpi));
+    add(&mut tab_controls, 2, mks("STATIC", t(lang, "Trwałość MB:", "Persist MB:"), 0, 0, 808, 304, 96, 18, 495, font_bold));
+    add(&mut tab_controls, 2, mks("EDIT", "0", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 808, 322, 92, 25, ID_RUFUS_PERS_MB, font_ui));
 
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", "WIM Idx:", 0, 0, 910, 304, 72, 18, 496, font_bold, dpi));
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "EDIT", "1", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 910, 322, 82, 25, ID_RUFUS_WTG_IDX, font_ui, dpi));
+    add(&mut tab_controls, 2, mks("STATIC", "WIM Idx:", 0, 0, 910, 304, 72, 18, 496, font_bold));
+    add(&mut tab_controls, 2, mks("EDIT", "1", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 910, 322, 82, 25, ID_RUFUS_WTG_IDX, font_ui));
 
-    let rq = mk_ctrl(hwnd, "BUTTON", t(lang, "Szybkie formatowanie", "Quick format"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 354, 190, 22, ID_RUFUS_CHK_QUICK, font_ui, dpi);
+    let rq = mks("BUTTON", t(lang, "Szybkie formatowanie", "Quick format"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 354, 190, 22, ID_RUFUS_CHK_QUICK, font_ui);
     set_checked(rq, true);
     add(&mut tab_controls, 2, rq);
-    let rsp = mk_ctrl(hwnd, "BUTTON", t(lang, "Dziel install.wim dla FAT32 (>4 GB)", "Split install.wim for FAT32 (>4 GB)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 228, 354, 260, 22, ID_RUFUS_CHK_SPLIT, font_ui, dpi);
+    let rsp = mks("BUTTON", t(lang, "Dziel install.wim dla FAT32 (>4 GB)", "Split install.wim for FAT32 (>4 GB)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 228, 354, 260, 22, ID_RUFUS_CHK_SPLIT, font_ui);
     set_checked(rsp, true);
     add(&mut tab_controls, 2, rsp);
-    let run = mk_ctrl(hwnd, "BUTTON", t(lang, "Zastosuj ustawienia z zakładki 4 (Windows 11/10)", "Apply settings from Tab 4 (Windows 11/10)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 498, 354, 370, 22, ID_RUFUS_CHK_UNATTEND, font_ui, dpi);
+    let run = mks("BUTTON", t(lang, "Zastosuj ustawienia z zakładki 4 (Windows 11/10)", "Apply settings from Tab 4 (Windows 11/10)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 498, 354, 370, 22, ID_RUFUS_CHK_UNATTEND, font_ui);
     set_checked(run, true);
     add(&mut tab_controls, 2, run);
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", "", 0, 0, 28, 382, 964, 20, ID_RUFUS_MODE_HINT, font_sub, dpi));
+    add(&mut tab_controls, 2, mks("STATIC", "", 0, 0, 28, 382, 964, 20, ID_RUFUS_MODE_HINT, font_sub));
 
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Utwórz bootowalny USB", "Create bootable USB"), BS_OWNERDRAW | WS_TABSTOP, 0, 28, 462, 260, 36, ID_RUFUS_BTN_START, font_bold, dpi));
-    add(&mut tab_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Przed rozpoczęciem sprawdzisz nazwę i pojemność wybranego dysku w oknie potwierdzenia.", "You will confirm the target drive name and size before any write begins."), 0, 0, 304, 470, 680, 22, 497, font_sub, dpi));
+    add(&mut tab_controls, 2, mks("BUTTON", t(lang, "Utwórz bootowalny USB", "Create bootable USB"), BS_OWNERDRAW | WS_TABSTOP, 0, 28, 462, 260, 36, ID_RUFUS_BTN_START, font_bold));
+    add(&mut tab_controls, 2, mks("STATIC", t(lang, "Przed rozpoczęciem sprawdzisz nazwę i pojemność wybranego dysku w oknie potwierdzenia.", "You will confirm the target drive name and size before any write begins."), 0, 0, 304, 470, 680, 22, 497, font_sub));
 
     // ── TAB 3: WINDOWS 11/10 CUSTOMIZER ──
-    let c_tpm = mk_ctrl(hwnd, "BUTTON", t(lang, "1. Omiń wymagania TPM 2.0, Secure Boot, 4 GB RAM, CPU i dysku", "1. Bypass TPM 2.0, Secure Boot, 4 GB RAM, CPU & storage checks"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 198, 530, 24, ID_WUE_TPM, font_ui, dpi);
+    let c_tpm = mks("BUTTON", t(lang, "1. Omiń wymagania TPM 2.0, Secure Boot, 4 GB RAM, CPU i dysku", "1. Bypass TPM 2.0, Secure Boot, 4 GB RAM, CPU & storage checks"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 198, 530, 24, ID_WUE_TPM, font_ui);
     set_checked(c_tpm, true);
     add(&mut tab_controls, 3, c_tpm);
-    let c_nro = mk_ctrl(hwnd, "BUTTON", t(lang, "2. Omiń wymaganie konta Microsoft (konto lokalne)", "2. Bypass mandatory Microsoft account (local account)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 226, 530, 24, ID_WUE_NRO, font_ui, dpi);
+    let c_nro = mks("BUTTON", t(lang, "2. Omiń wymaganie konta Microsoft (konto lokalne)", "2. Bypass mandatory Microsoft account (local account)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 226, 530, 24, ID_WUE_NRO, font_ui);
     set_checked(c_nro, true);
     add(&mut tab_controls, 3, c_nro);
-    add(&mut tab_controls, 3, mk_ctrl(hwnd, "BUTTON", t(lang, "3. Utwórz lokalne konto Administratora:", "3. Create local Administrator account:"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 254, 300, 24, ID_WUE_USER_CHK, font_ui, dpi));
-    add(&mut tab_controls, 3, mk_ctrl(hwnd, "EDIT", "User", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 336, 254, 220, 24, ID_WUE_USER_NAME, font_ui, dpi));
-    let c_loc = mk_ctrl(hwnd, "BUTTON", t(lang, "4. Kopiuj język, klawiaturę i strefę czasową z tego PC", "4. Copy language, keyboard & time zone from this PC"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 282, 530, 24, ID_WUE_LOCALE, font_ui, dpi);
+    add(&mut tab_controls, 3, mks("BUTTON", t(lang, "3. Utwórz lokalne konto Administratora:", "3. Create local Administrator account:"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 254, 300, 24, ID_WUE_USER_CHK, font_ui));
+    add(&mut tab_controls, 3, mks("EDIT", "User", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 336, 254, 220, 24, ID_WUE_USER_NAME, font_ui));
+    let c_loc = mks("BUTTON", t(lang, "4. Kopiuj język, klawiaturę i strefę czasową z tego PC", "4. Copy language, keyboard & time zone from this PC"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 282, 530, 24, ID_WUE_LOCALE, font_ui);
     set_checked(c_loc, true);
     add(&mut tab_controls, 3, c_loc);
-    let c_pri = mk_ctrl(hwnd, "BUTTON", t(lang, "5. Wyłącz telemetrię i pytania o prywatność (OOBE)", "5. Disable telemetry & privacy questions (OOBE)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 310, 530, 24, ID_WUE_PRIVACY, font_ui, dpi);
+    let c_pri = mks("BUTTON", t(lang, "5. Wyłącz telemetrię i pytania o prywatność (OOBE)", "5. Disable telemetry & privacy questions (OOBE)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 310, 530, 24, ID_WUE_PRIVACY, font_ui);
     set_checked(c_pri, true);
     add(&mut tab_controls, 3, c_pri);
-    let c_bl = mk_ctrl(hwnd, "BUTTON", t(lang, "6. Wyłącz automatyczne szyfrowanie BitLocker", "6. Disable automatic BitLocker device encryption"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 338, 530, 24, ID_WUE_BITLOCKER, font_ui, dpi);
+    let c_bl = mks("BUTTON", t(lang, "6. Wyłącz automatyczne szyfrowanie BitLocker", "6. Disable automatic BitLocker device encryption"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 338, 530, 24, ID_WUE_BITLOCKER, font_ui);
     set_checked(c_bl, true);
     add(&mut tab_controls, 3, c_bl);
-    let c_qol = mk_ctrl(hwnd, "BUTTON", t(lang, "7. Wyłącz Copilot, Fast Startup, OneDrive, Teams i włącz klasyczne menu", "7. Disable Copilot, Fast Startup, OneDrive, Teams & classic context menu"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 366, 530, 24, ID_WUE_QOL, font_ui, dpi);
+    let c_qol = mks("BUTTON", t(lang, "7. Wyłącz Copilot, Fast Startup, OneDrive, Teams i włącz klasyczne menu", "7. Disable Copilot, Fast Startup, OneDrive, Teams & classic context menu"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 366, 530, 24, ID_WUE_QOL, font_ui);
     set_checked(c_qol, true);
     add(&mut tab_controls, 3, c_qol);
-    add(&mut tab_controls, 3, mk_ctrl(hwnd, "BUTTON", t(lang, "8. Ukryj dyski wewnętrzne w Windows To Go", "8. Keep internal drives offline for Windows To Go"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 394, 530, 24, ID_WUE_OFFLINE_WTG, font_ui, dpi));
-    add(&mut tab_controls, 3, mk_ctrl(hwnd, "BUTTON", t(lang, "9. Włącz politykę bootloadera UEFI CA 2023 (SkuSiPolicy.p7b)", "9. Apply UEFI CA 2023 bootloader policy (SkuSiPolicy.p7b)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 422, 530, 24, ID_WUE_CA2023, font_ui, dpi));
+    add(&mut tab_controls, 3, mks("BUTTON", t(lang, "8. Ukryj dyski wewnętrzne w Windows To Go", "8. Keep internal drives offline for Windows To Go"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 394, 530, 24, ID_WUE_OFFLINE_WTG, font_ui));
+    add(&mut tab_controls, 3, mks("BUTTON", t(lang, "9. Włącz politykę bootloadera UEFI CA 2023 (SkuSiPolicy.p7b)", "9. Apply UEFI CA 2023 bootloader policy (SkuSiPolicy.p7b)"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 422, 530, 24, ID_WUE_CA2023, font_ui));
 
-    add(&mut tab_controls, 3, mk_ctrl(hwnd, "BUTTON", t(lang, "Wgraj na wybrany USB", "Write to selected USB"), BS_OWNERDRAW | WS_TABSTOP, 0, 28, 462, 204, 34, ID_WUE_BTN_WRITE_USB, font_bold, dpi));
-    add(&mut tab_controls, 3, mk_ctrl(hwnd, "BUTTON", t(lang, "Zapisz plik XML…", "Save XML file…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 240, 462, 168, 34, ID_WUE_BTN_SAVE, font_ui, dpi));
-    add(&mut tab_controls, 3, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj XML", "Copy XML"), BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 462, 140, 34, ID_WUE_BTN_COPY_XML, font_ui, dpi));
+    add(&mut tab_controls, 3, mks("BUTTON", t(lang, "Wgraj na wybrany USB", "Write to selected USB"), BS_OWNERDRAW | WS_TABSTOP, 0, 28, 462, 204, 34, ID_WUE_BTN_WRITE_USB, font_bold));
+    add(&mut tab_controls, 3, mks("BUTTON", t(lang, "Zapisz plik XML…", "Save XML file…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 240, 462, 168, 34, ID_WUE_BTN_SAVE, font_ui));
+    add(&mut tab_controls, 3, mks("BUTTON", t(lang, "Kopiuj XML", "Copy XML"), BS_PUSHBUTTON | WS_TABSTOP, 0, 416, 462, 140, 34, ID_WUE_BTN_COPY_XML, font_ui));
 
-    add(&mut tab_controls, 3, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 598, 196, 394, 300, ID_WUE_PREVIEW, font_mono, dpi));
+    add(&mut tab_controls, 3, mks("EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 598, 196, 394, 300, ID_WUE_PREVIEW, font_mono));
 
-    // ── TAB 4: POBIERZ ISO (Downloader — all bugs fixed) ──
-    let wver = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 28, 194, 174, 120, ID_DL_WIN_VER, font_ui, dpi);
+    // ── TAB 4: POBIERZ ISO (Downloader — official Microsoft MCT + SHA-256 Linux) ──
+    let wver = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 28, 194, 174, 120, ID_DL_WIN_VER, font_ui);
     combo_add(wver, "Windows 11");
     combo_add(wver, "Windows 10");
     combo_add(wver, "UEFI Shell 2.2");
     unsafe { SendMessageW(wver, CB_SETCURSEL, 0, 0) };
     add(&mut tab_controls, 4, wver);
-    let wlang = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 212, 194, 138, 120, ID_DL_WIN_LANG, font_ui, dpi);
+    let wlang = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 212, 194, 138, 120, ID_DL_WIN_LANG, font_ui);
     combo_add(wlang, "Polski");
     combo_add(wlang, "Angielski");
     combo_add(wlang, "Niemiecki");
     unsafe { SendMessageW(wlang, CB_SETCURSEL, 0, 0) };
     add(&mut tab_controls, 4, wlang);
-    let warch = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 360, 194, 96, 120, ID_DL_WIN_ARCH, font_ui, dpi);
+    let warch = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 360, 194, 96, 120, ID_DL_WIN_ARCH, font_ui);
     combo_add(warch, "x64");
     combo_add(warch, "arm64");
     unsafe { SendMessageW(warch, CB_SETCURSEL, 0, 0) };
     add(&mut tab_controls, 4, warch);
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "BUTTON", t(lang, "Pobierz link z Microsoft", "Get Microsoft URL"), BS_PUSHBUTTON | WS_TABSTOP, 0, 466, 192, 232, 28, ID_DL_BTN_FIDO, font_bold, dpi));
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "STATIC", t(lang, "Link jest ważny ok. 24 godz. (Fido)", "URL expires in ~24h (Fido)"), 0, 0, 710, 198, 282, 20, 690, font_sub, dpi));
+    add(&mut tab_controls, 4, mks("BUTTON", t(lang, "Pobierz link z Microsoft", "Get Microsoft URL"), BS_PUSHBUTTON | WS_TABSTOP, 0, 466, 192, 232, 28, ID_DL_BTN_FIDO, font_bold));
+    add(&mut tab_controls, 4, mks("STATIC", t(lang, "Z UAC → gotowy .iso · bez UAC → .esd", "With UAC → .iso · without UAC → .esd"), 0, 0, 710, 198, 282, 20, 690, font_sub));
 
-    let cat_list = mk_ctrl(
-        hwnd,
+    let cat_list = mks(
         "LISTBOX",
         "",
         LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
@@ -1475,7 +1505,6 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         98,
         ID_DL_LIST_CATALOG,
         font_mono,
-        dpi,
     );
     for c in curated_iso_catalog() {
         let tag = match c.source {
@@ -1489,106 +1518,105 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     }
     add(&mut tab_controls, 4, cat_list);
 
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "STATIC", "URL:", 0, 0, 28, 444, 40, 22, 692, font_bold, dpi));
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 70, 441, 666, 25, ID_DL_URL, font_ui, dpi));
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj URL", "Copy URL"), BS_PUSHBUTTON | WS_TABSTOP, 0, 744, 441, 92, 25, ID_DL_BTN_COPY_URL, font_ui, dpi));
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "BUTTON", t(lang, "Otwórz w przeglądarce", "Open in browser"), BS_PUSHBUTTON | WS_TABSTOP, 0, 842, 441, 150, 25, ID_DL_BTN_OPEN_URL, font_ui, dpi));
+    add(&mut tab_controls, 4, mks("STATIC", "URL:", 0, 0, 28, 444, 40, 22, 692, font_bold));
+    add(&mut tab_controls, 4, mks("EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 70, 441, 666, 25, ID_DL_URL, font_ui));
+    add(&mut tab_controls, 4, mks("BUTTON", t(lang, "Kopiuj URL", "Copy URL"), BS_PUSHBUTTON | WS_TABSTOP, 0, 744, 441, 92, 25, ID_DL_BTN_COPY_URL, font_ui));
+    add(&mut tab_controls, 4, mks("BUTTON", t(lang, "Otwórz w przeglądarce", "Open in browser"), BS_PUSHBUTTON | WS_TABSTOP, 0, 842, 441, 150, 25, ID_DL_BTN_OPEN_URL, font_ui));
 
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "BUTTON", t(lang, "Pobierz plik ISO…", "Download ISO…"), BS_OWNERDRAW | WS_TABSTOP, 0, 28, 474, 182, 28, ID_DL_BTN_TO_FILE, font_bold, dpi));
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "BUTTON", t(lang, "Pobierz na USB Ventoy", "Download to Ventoy USB"), BS_PUSHBUTTON | WS_TABSTOP, 0, 218, 474, 196, 28, ID_DL_BTN_TO_VENTOY, font_ui, dpi));
-    let auto_ld = mk_ctrl(hwnd, "BUTTON", t(lang, "Załaduj po pobraniu", "Auto-load when done"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 426, 477, 160, 22, ID_DL_CHK_AUTOLOAD, font_ui, dpi);
+    add(&mut tab_controls, 4, mks("BUTTON", t(lang, "Pobierz obraz…", "Download image…"), BS_OWNERDRAW | WS_TABSTOP, 0, 28, 474, 182, 28, ID_DL_BTN_TO_FILE, font_bold));
+    add(&mut tab_controls, 4, mks("BUTTON", t(lang, "Pobierz na USB Ventoy", "Download to Ventoy USB"), BS_PUSHBUTTON | WS_TABSTOP, 0, 218, 474, 196, 28, ID_DL_BTN_TO_VENTOY, font_ui));
+    let auto_ld = mks("BUTTON", t(lang, "Załaduj po pobraniu", "Auto-load when done"), BS_AUTOCHECKBOX | WS_TABSTOP, 0, 426, 477, 160, 22, ID_DL_CHK_AUTOLOAD, font_ui);
     set_checked(auto_ld, true);
     add(&mut tab_controls, 4, auto_ld);
-    add(&mut tab_controls, 4, mk_ctrl(hwnd, "STATIC", t(lang, "Wybierz system powyżej, aby wypełnić adres.", "Select an OS above to populate the URL."), 0, 0, 594, 479, 398, 20, ID_DL_STATUS, font_sub, dpi));
+    add(&mut tab_controls, 4, mks("STATIC", t(lang, "Wybierz system powyżej, aby wypełnić adres.", "Select an OS above to populate the URL."), 0, 0, 594, 479, 398, 20, ID_DL_STATUS, font_sub));
 
     // ── TAB 5: DIAGNOSTYKA (S.M.A.R.T. + DiskMark + Hash/Surface Tools) ──
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "S.M.A.R.T. i Info o Dysku", "S.M.A.R.T. & Disk Info"), BS_OWNERDRAW | WS_TABSTOP, 0, 14, 146, 328, 28, ID_DIAG_SUB_SMART, font_bold, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Benchmark Prędkości (I/O)", "Speed Benchmark (I/O)"), BS_OWNERDRAW | WS_TABSTOP, 0, 346, 146, 328, 28, ID_DIAG_SUB_MARK, font_bold, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Sumy Hash i Test Nośnika", "File Hash & Surface Scan"), BS_OWNERDRAW | WS_TABSTOP, 0, 678, 146, 328, 28, ID_DIAG_SUB_TOOLS, font_bold, dpi));
+    add(&mut tab_controls, 5, mks("BUTTON", t(lang, "S.M.A.R.T. i Info o Dysku", "S.M.A.R.T. & Disk Info"), BS_OWNERDRAW | WS_TABSTOP, 0, 14, 146, 328, 28, ID_DIAG_SUB_SMART, font_bold));
+    add(&mut tab_controls, 5, mks("BUTTON", t(lang, "Benchmark Prędkości (I/O)", "Speed Benchmark (I/O)"), BS_OWNERDRAW | WS_TABSTOP, 0, 346, 146, 328, 28, ID_DIAG_SUB_MARK, font_bold));
+    add(&mut tab_controls, 5, mks("BUTTON", t(lang, "Sumy Hash i Test Nośnika", "File Hash & Surface Scan"), BS_OWNERDRAW | WS_TABSTOP, 0, 678, 146, 328, 28, ID_DIAG_SUB_TOOLS, font_bold));
 
     let mut diag_sub_controls: [Vec<HWND>; 3] = Default::default();
     let dadd = |dc: &mut [Vec<HWND>; 3], si: usize, h: HWND| dc[si].push(h);
 
-    // Sub-tab 0: S.M.A.R.T. & Disk Info
-    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 28, 224, 656, 240, ID_SMART_COMBO_DISK, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP, 0, 692, 224, 90, 25, ID_SMART_BTN_REFRESH, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj", "Copy"), BS_PUSHBUTTON | WS_TABSTOP, 0, 788, 224, 96, 25, ID_SMART_BTN_COPY, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Zapisz .txt", "Save .txt"), BS_PUSHBUTTON | WS_TABSTOP, 0, 890, 224, 102, 25, ID_SMART_BTN_SAVE, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 28, 330, 964, 168, ID_SMART_EDIT_TABLE, font_mono, dpi));
+    // Sub-tab 0: S.M.A.R.T. & Disk Info (visual dashboard painted directly with GDI)
+    dadd(&mut diag_sub_controls, 0, mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 28, 224, 656, 240, ID_SMART_COMBO_DISK, font_ui));
+    dadd(&mut diag_sub_controls, 0, mks("BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP, 0, 692, 224, 90, 25, ID_SMART_BTN_REFRESH, font_ui));
+    dadd(&mut diag_sub_controls, 0, mks("BUTTON", t(lang, "Kopiuj", "Copy"), BS_PUSHBUTTON | WS_TABSTOP, 0, 788, 224, 96, 25, ID_SMART_BTN_COPY, font_ui));
+    dadd(&mut diag_sub_controls, 0, mks("BUTTON", t(lang, "Zapisz .txt", "Save .txt"), BS_PUSHBUTTON | WS_TABSTOP, 0, 890, 224, 102, 25, ID_SMART_BTN_SAVE, font_ui));
 
     // Sub-tab 1: Speed Benchmark (CrystalDiskMark-class Direct I/O + IOCP)
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Wolumin:", "Volume:"), 0, 0, 28, 226, 62, 20, 793, font_bold, dpi));
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 92, 223, 316, 220, ID_MARK_COMBO_VOL, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Profil:", "Profile:"), 0, 0, 416, 226, 44, 20, 794, font_bold, dpi));
-    let mprof = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 462, 223, 138, 160, ID_MARK_COMBO_PROFILE, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", t(lang, "Wolumin:", "Volume:"), 0, 0, 28, 226, 62, 20, 793, font_bold));
+    dadd(&mut diag_sub_controls, 1, mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 92, 223, 316, 220, ID_MARK_COMBO_VOL, font_ui));
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", t(lang, "Profil:", "Profile:"), 0, 0, 416, 226, 44, 20, 794, font_bold));
+    let mprof = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 462, 223, 138, 160, ID_MARK_COMBO_PROFILE, font_ui);
     for p in ["Default (CDM)", "NVMe Peak", "Real World", t(lang, "Własny (Custom)", "Custom")] { combo_add(mprof, p); }
     unsafe { SendMessageW(mprof, CB_SETCURSEL, 0, 0) };
     dadd(&mut diag_sub_controls, 1, mprof);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Plik:", "Size:"), 0, 0, 608, 226, 32, 20, 795, font_bold, dpi));
-    let msz = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 642, 223, 92, 180, ID_MARK_COMBO_SIZE, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", t(lang, "Plik:", "Size:"), 0, 0, 608, 226, 32, 20, 795, font_bold));
+    let msz = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 642, 223, 92, 180, ID_MARK_COMBO_SIZE, font_ui);
     for sz in ["64 MiB", "256 MiB", "512 MiB", "1 GiB", "2 GiB", "4 GiB", "8 GiB"] { combo_add(msz, sz); }
     unsafe { SendMessageW(msz, CB_SETCURSEL, 3, 0) };
     dadd(&mut diag_sub_controls, 1, msz);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Cykle:", "Passes:"), 0, 0, 742, 226, 42, 20, 796, font_bold, dpi));
-    let mpass = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 786, 223, 52, 140, ID_MARK_COMBO_PASSES, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", t(lang, "Cykle:", "Passes:"), 0, 0, 742, 226, 42, 20, 796, font_bold));
+    let mpass = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 786, 223, 52, 140, ID_MARK_COMBO_PASSES, font_ui);
     for ps in ["1", "2", "3", "5", "9"] { combo_add(mpass, ps); }
     unsafe { SendMessageW(mpass, CB_SETCURSEL, 2, 0) };
     dadd(&mut diag_sub_controls, 1, mpass);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP, 0, 846, 223, 72, 25, ID_MARK_BTN_REFRESH_VOL, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj", "Copy"), BS_PUSHBUTTON | WS_TABSTOP, 0, 922, 223, 70, 25, ID_MARK_BTN_COPY, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 1, mks("BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP, 0, 846, 223, 72, 25, ID_MARK_BTN_REFRESH_VOL, font_ui));
+    dadd(&mut diag_sub_controls, 1, mks("BUTTON", t(lang, "Kopiuj", "Copy"), BS_PUSHBUTTON | WS_TABSTOP, 0, 922, 223, 70, 25, ID_MARK_BTN_COPY, font_ui));
 
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Czas:", "Time:"), 0, 0, 28, 258, 38, 20, 797, font_bold, dpi));
-    let mtime = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 68, 255, 58, 140, ID_MARK_COMBO_TIME, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", t(lang, "Czas:", "Time:"), 0, 0, 28, 258, 38, 20, 797, font_bold));
+    let mtime = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 68, 255, 58, 140, ID_MARK_COMBO_TIME, font_ui);
     for tm in ["1 s", "3 s", "5 s", "10 s"] { combo_add(mtime, tm); }
     unsafe { SendMessageW(mtime, CB_SETCURSEL, 2, 0) };
     dadd(&mut diag_sub_controls, 1, mtime);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Dane:", "Fill:"), 0, 0, 134, 258, 38, 20, 798, font_bold, dpi));
-    let mfill = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 174, 255, 88, 100, ID_MARK_COMBO_FILL, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", t(lang, "Dane:", "Fill:"), 0, 0, 134, 258, 38, 20, 798, font_bold));
+    let mfill = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 174, 255, 88, 100, ID_MARK_COMBO_FILL, font_ui);
     combo_add(mfill, t(lang, "Losowe", "Random"));
     combo_add(mfill, "Zero 0x00");
     unsafe { SendMessageW(mfill, CB_SETCURSEL, 0, 0) };
     dadd(&mut diag_sub_controls, 1, mfill);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Tryb:", "Mode:"), 0, 0, 270, 258, 36, 20, 799, font_bold, dpi));
-    let mdir = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 308, 255, 136, 140, ID_MARK_COMBO_DIR, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", t(lang, "Tryb:", "Mode:"), 0, 0, 270, 258, 36, 20, 799, font_bold));
+    let mdir = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 308, 255, 136, 140, ID_MARK_COMBO_DIR, font_ui);
     for dr in ["R + W", "R + W + Mix 70/30", t(lang, "Tylko Read", "Read only"), t(lang, "Tylko Write", "Write only")] { combo_add(mdir, dr); }
     unsafe { SendMessageW(mdir, CB_SETCURSEL, 0, 0) };
     dadd(&mut diag_sub_controls, 1, mdir);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Blok:", "Blk:"), 0, 0, 452, 258, 34, 20, 800, font_ui, dpi));
-    let mblk = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 488, 255, 76, 160, ID_MARK_COMBO_BLOCK, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", t(lang, "Blok:", "Blk:"), 0, 0, 452, 258, 34, 20, 800, font_ui));
+    let mblk = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 488, 255, 76, 160, ID_MARK_COMBO_BLOCK, font_ui);
     for b in ["4 KiB", "16 KiB", "64 KiB", "128 KiB", "512 KiB", "1 MiB", "4 MiB"] { combo_add(mblk, b); }
     unsafe { SendMessageW(mblk, CB_SETCURSEL, 0, 0) };
     dadd(&mut diag_sub_controls, 1, mblk);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", "Q:", 0, 0, 572, 258, 18, 20, 801, font_ui, dpi));
-    let mq = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 592, 255, 54, 180, ID_MARK_COMBO_Q, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", "Q:", 0, 0, 572, 258, 18, 20, 801, font_ui));
+    let mq = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 592, 255, 54, 180, ID_MARK_COMBO_Q, font_ui);
     for q in ["1", "2", "4", "8", "16", "32", "64", "128"] { combo_add(mq, q); }
     unsafe { SendMessageW(mq, CB_SETCURSEL, 5, 0) };
     dadd(&mut diag_sub_controls, 1, mq);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", "T:", 0, 0, 654, 258, 16, 20, 802, font_ui, dpi));
-    let mt = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 672, 255, 50, 160, ID_MARK_COMBO_T, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 1, mks("STATIC", "T:", 0, 0, 654, 258, 16, 20, 802, font_ui));
+    let mt = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 672, 255, 50, 160, ID_MARK_COMBO_T, font_ui);
     for th in ["1", "2", "4", "8", "16"] { combo_add(mt, th); }
     unsafe { SendMessageW(mt, CB_SETCURSEL, 0, 0) };
     dadd(&mut diag_sub_controls, 1, mt);
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "▶ Start Benchmark", "▶ Start Benchmark"), BS_OWNERDRAW | WS_TABSTOP, 0, 736, 253, 256, 29, ID_MARK_BTN_START, font_bold, dpi));
-    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 28, 455, 964, 48, ID_MARK_EDIT_OUT, font_mono, dpi));
+    dadd(&mut diag_sub_controls, 1, mks("BUTTON", t(lang, "▶ Start Benchmark", "▶ Start Benchmark"), BS_OWNERDRAW | WS_TABSTOP, 0, 736, 253, 256, 29, ID_MARK_BTN_START, font_bold));
+    dadd(&mut diag_sub_controls, 1, mks("EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 28, 455, 964, 48, ID_MARK_EDIT_OUT, font_mono));
 
     // Sub-tab 2: File Hash & USB Surface Tools (existing ID_TOOL_* preserved)
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 224, 608, 25, ID_TOOL_FILE, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Wybierz plik…", "Select file…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 644, 224, 108, 25, ID_TOOL_BROWSE, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Oblicz sumy", "Compute hashes"), BS_OWNERDRAW | WS_TABSTOP, 0, 758, 224, 118, 25, ID_TOOL_BTN_HASH, font_bold, dpi));
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj SHA-256", "Copy SHA-256"), BS_PUSHBUTTON | WS_TABSTOP, 0, 882, 224, 110, 25, ID_TOOL_BTN_COPY_SHA, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 2, mks("EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 224, 608, 25, ID_TOOL_FILE, font_ui));
+    dadd(&mut diag_sub_controls, 2, mks("BUTTON", t(lang, "Wybierz plik…", "Select file…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 644, 224, 108, 25, ID_TOOL_BROWSE, font_ui));
+    dadd(&mut diag_sub_controls, 2, mks("BUTTON", t(lang, "Oblicz sumy", "Compute hashes"), BS_OWNERDRAW | WS_TABSTOP, 0, 758, 224, 118, 25, ID_TOOL_BTN_HASH, font_bold));
+    dadd(&mut diag_sub_controls, 2, mks("BUTTON", t(lang, "Kopiuj SHA-256", "Copy SHA-256"), BS_PUSHBUTTON | WS_TABSTOP, 0, 882, 224, 110, 25, ID_TOOL_BTN_COPY_SHA, font_ui));
 
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Oczekiwany hash:", "Expected hash:"), 0, 0, 28, 257, 128, 22, 791, font_bold, dpi));
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 160, 254, 832, 24, ID_TOOL_EXPECTED, font_mono, dpi));
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE, 28, 284, 964, 80, ID_TOOL_HASH_OUT, font_mono, dpi));
+    dadd(&mut diag_sub_controls, 2, mks("STATIC", t(lang, "Oczekiwany hash:", "Expected hash:"), 0, 0, 28, 257, 128, 22, 791, font_bold));
+    dadd(&mut diag_sub_controls, 2, mks("EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 160, 254, 832, 24, ID_TOOL_EXPECTED, font_mono));
+    dadd(&mut diag_sub_controls, 2, mks("EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE, 28, 284, 964, 80, ID_TOOL_HASH_OUT, font_mono));
 
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Skan odczytu (bezpieczny)", "Read-only scan (safe)"), BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 434, 212, 34, ID_TOOL_BTN_SCAN_RO, font_ui, dpi));
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Test błędów i podróbek", "Bad blocks & fake USB test"), BS_PUSHBUTTON | WS_TABSTOP, 0, 250, 434, 224, 34, ID_TOOL_BTN_BADBLOCKS, font_ui, dpi));
-    let rfs_rst = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 628, 439, 108, 120, ID_TOOL_RESTORE_FS, font_ui, dpi);
+    dadd(&mut diag_sub_controls, 2, mks("BUTTON", t(lang, "Skan odczytu (bezpieczny)", "Read-only scan (safe)"), BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 434, 212, 34, ID_TOOL_BTN_SCAN_RO, font_ui));
+    dadd(&mut diag_sub_controls, 2, mks("BUTTON", t(lang, "Test błędów i podróbek", "Bad blocks & fake USB test"), BS_PUSHBUTTON | WS_TABSTOP, 0, 250, 434, 224, 34, ID_TOOL_BTN_BADBLOCKS, font_ui));
+    let rfs_rst = mks("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 628, 439, 108, 120, ID_TOOL_RESTORE_FS, font_ui);
     for f in ["exFAT", "NTFS", "FAT32"] { combo_add(rfs_rst, f); }
     unsafe { SendMessageW(rfs_rst, CB_SETCURSEL, 0, 0) };
     dadd(&mut diag_sub_controls, 2, rfs_rst);
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Przywróć pojemność USB", "Restore full USB capacity"), BS_OWNERDRAW | WS_TABSTOP, 0, 746, 434, 246, 34, ID_TOOL_BTN_RESTORE, font_bold, dpi));
-    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Test błędów i przywracanie pojemności usuwają wszystkie dane na wybranym nośniku USB.", "Bad-block write test and capacity restore erase all data on the selected USB drive."), 0, 0, 28, 478, 964, 18, 792, font_sub, dpi));
+    dadd(&mut diag_sub_controls, 2, mks("BUTTON", t(lang, "Przywróć pojemność USB", "Restore full USB capacity"), BS_OWNERDRAW | WS_TABSTOP, 0, 746, 434, 246, 34, ID_TOOL_BTN_RESTORE, font_bold));
+    dadd(&mut diag_sub_controls, 2, mks("STATIC", t(lang, "Test błędów i przywracanie pojemności usuwają wszystkie dane na wybranym nośniku USB.", "Bad-block write test and capacity restore erase all data on the selected USB drive."), 0, 0, 28, 478, 964, 18, 792, font_sub));
 
     let (tx, rx) = channel();
     let mut state = AppState {
@@ -1626,8 +1654,11 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         progress_visual: ProgressVisual::Idle,
         anim_tick: 0,
         log_lines: Vec::new(),
+        etcher_auth_visible: false,
+        pending_url_flash: None,
         dl_suggested_filename: None,
         dl_expected_sha256: None,
+        dl_expected_sha1: None,
         last_hash: None,
         suppress_auto_open: false,
         combo_disk,
@@ -1657,7 +1688,7 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
 }
 
 fn rebuild_language(hwnd: HWND) {
-    let (next_lang, is_admin, tab, diag_sub, logs, last_url, last_fname, last_sha, prev_pv, prev_status, prev_smart, prev_mark, prev_hash, prev_started) =
+    let (next_lang, is_admin, tab, diag_sub, logs, last_url, last_fname, last_sha, last_sha1, auth_vis, prev_pv, prev_status, prev_smart, prev_mark, prev_hash, prev_started) =
         APP.with(|cell| {
             let mut guard = cell.borrow_mut();
             let st = guard.as_mut().unwrap();
@@ -1669,6 +1700,8 @@ fn rebuild_language(hwnd: HWND) {
             let lu = get_text(dlg(hwnd, ID_DL_URL));
             let lf = st.dl_suggested_filename.clone();
             let ls = st.dl_expected_sha256.clone();
+            let ls1 = st.dl_expected_sha1.clone();
+            let av = st.etcher_auth_visible;
             let pv = st.progress_visual;
             let pst = if matches!(st.progress_visual, ProgressVisual::Idle) && !st.busy {
                 None
@@ -1695,12 +1728,13 @@ fn rebuild_language(hwnd: HWND) {
                 if !st.dock_brush.is_null() { DeleteObject(st.dock_brush); }
                 if !st.term_brush.is_null() { DeleteObject(st.term_brush); }
             }
-            (nl, adm, tab, ds, logs, lu, lf, ls, pv, pst, ps, pm, ph, pstart)
+            (nl, adm, tab, ds, logs, lu, lf, ls, ls1, av, pv, pst, ps, pm, ph, pstart)
         });
     build_controls(hwnd, is_admin, next_lang, tab);
     APP.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.job_started_at = prev_started;
+            st.etcher_auth_visible = auth_vis;
             st.log_lines = logs;
             let joined = st.log_lines.join("\r\n");
             set_text(st.edit_log, &joined);
@@ -1717,9 +1751,9 @@ fn rebuild_language(hwnd: HWND) {
                 set_text(dlg(hwnd, ID_DL_URL), &last_url);
                 st.dl_suggested_filename = last_fname;
                 st.dl_expected_sha256 = last_sha;
+                st.dl_expected_sha1 = last_sha1;
             }
             if let Some(sr) = prev_smart {
-                set_text(dlg(hwnd, ID_SMART_EDIT_TABLE), &sr.format_table_text(st.lang.is_pl()));
                 st.smart_report = Some(sr);
             }
             if let Some(mr) = prev_mark {
@@ -1730,6 +1764,7 @@ fn rebuild_language(hwnd: HWND) {
                 st.last_hash = Some(lh);
                 render_hash_output(st);
             }
+            layout_etcher_url_row(hwnd, st.dpi, st.etcher_auth_visible, st.active_tab == 0);
             switch_diag_subtab(st, diag_sub);
         }
     });
@@ -1748,6 +1783,7 @@ fn trigger_catalog_selection(state: &mut AppState, sel: isize) {
         set_text(dlg(state.hwnd, ID_DL_URL), &direct.url);
         state.dl_suggested_filename = Some(direct.suggested_filename.clone());
         state.dl_expected_sha256 = None;
+        state.dl_expected_sha1 = None;
         let msg = format!(
             "{}: {} ({})",
             t(state.lang, "Gotowy", "Ready"),
@@ -1760,6 +1796,7 @@ fn trigger_catalog_selection(state: &mut AppState, sel: isize) {
         set_text(dlg(state.hwnd, ID_DL_URL), "");
         state.dl_suggested_filename = None;
         state.dl_expected_sha256 = None;
+        state.dl_expected_sha1 = None;
         let status = format!(
             "{} {}…",
             t(state.lang, "Pobieranie linku dla", "Resolving latest URL for"),
@@ -1775,6 +1812,7 @@ fn trigger_catalog_selection(state: &mut AppState, sel: isize) {
                 url: resolved.url.clone(),
                 filename: resolved.suggested_filename.clone(),
                 sha256: resolved.expected_sha256.clone(),
+                sha1: None,
                 status: st_txt,
             });
             Ok(format!("Gotowy link: {} ({})", name_owned, resolved.suggested_filename))
@@ -1784,7 +1822,7 @@ fn trigger_catalog_selection(state: &mut AppState, sel: isize) {
 
 fn handle_command(hwnd: HWND, id: isize, notif: u16) {
     // Fast-ignore EN_CHANGE on non-live text edits (prevents unnecessary re-entry during SetWindowTextW)
-    if notif == EN_CHANGE && id != ID_WUE_USER_NAME && id != ID_TOOL_EXPECTED {
+    if notif == EN_CHANGE && id != ID_WUE_USER_NAME && id != ID_TOOL_EXPECTED && id != ID_ETCHER_URL {
         return;
     }
 
@@ -1793,6 +1831,17 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
             return;
         };
         let Some(state) = guard.as_mut() else { return };
+
+        // Hide conditional auth fields when URL field is cleared
+        if id == ID_ETCHER_URL && notif == EN_CHANGE {
+            if state.etcher_auth_visible && get_text(dlg(hwnd, ID_ETCHER_URL)).trim().is_empty() {
+                state.etcher_auth_visible = false;
+                set_text(dlg(hwnd, ID_ETCHER_AUTH_USER), "");
+                set_text(dlg(hwnd, ID_ETCHER_AUTH_PASS), "");
+                layout_etcher_url_row(hwnd, state.dpi, false, state.active_tab == 0);
+            }
+            return;
+        }
 
         // Navigation tabs
         if (ID_NAV_TAB_0..=ID_NAV_TAB_5).contains(&id) {
@@ -1940,22 +1989,9 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                     msgbox(hwnd, "Obraz → USB", t(state.lang, "Krok 1: wybierz plik obrazu.", "Step 1: select an image file."), MB_OK | MB_ICONWARNING);
                     return;
                 }
-                let multi = is_checked(dlg(hwnd, ID_ETCHER_CHK_MULTI));
-                let targets: Vec<u32> = if multi {
-                    state.disks.iter().filter(|d| !d.is_system).map(|d| d.disk_number).collect()
-                } else {
-                    match require_disk(state) {
-                        Some(d) => vec![d.disk_number],
-                        None => return,
-                    }
-                };
-                if targets.is_empty() {
-                    msgbox(hwnd, "Obraz → USB", t(state.lang, "Brak nośników USB do zapisu.", "No USB drives available."), MB_OK | MB_ICONWARNING);
-                    return;
-                }
-                if let Some(d) = selected_disk(state) {
-                    if !confirm_destructive(state, &d, "Zapis obrazu na USB") { return; }
-                }
+                let Some(d) = require_disk(state) else { return };
+                if !confirm_destructive(state, &d, "Zapis obrazu na USB") { return; }
+                let targets = vec![d.disk_number];
                 let verify = is_checked(dlg(hwnd, ID_ETCHER_CHK_VERIFY));
                 let eject = is_checked(dlg(hwnd, ID_ETCHER_CHK_EJECT));
                 let src = ImageSource::LocalFile(PathBuf::from(src_txt));
@@ -1990,24 +2026,59 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 });
             }
             ID_ETCHER_BTN_FLASH_URL => {
-                let url = get_text(dlg(hwnd, ID_ETCHER_URL));
-                if url.trim().is_empty() {
+                let url = get_text(dlg(hwnd, ID_ETCHER_URL)).trim().to_string();
+                if url.is_empty() {
                     msgbox(hwnd, "Obraz → USB", t(state.lang, "Krok 1: wklej adres HTTP/HTTPS obrazu.", "Step 1: paste an HTTP/HTTPS image URL."), MB_OK | MB_ICONWARNING);
                     return;
                 }
                 let Some(d) = require_disk(state) else { return };
-                if !confirm_destructive(state, &d, "Zapis obrazu z URL") { return; }
                 let user = get_text(dlg(hwnd, ID_ETCHER_AUTH_USER));
                 let pass = get_text(dlg(hwnd, ID_ETCHER_AUTH_PASS));
                 let verify = is_checked(dlg(hwnd, ID_ETCHER_CHK_VERIFY));
                 let eject = is_checked(dlg(hwnd, ID_ETCHER_CHK_EJECT));
+                let dn = d.disk_number;
+
+                if !state.etcher_auth_visible || (user.is_empty() && pass.is_empty()) {
+                    let lang = state.lang;
+                    spawn_outcome_job(
+                        state,
+                        t(lang, "Sprawdzanie czy link wymaga logowania…", "Checking whether URL requires login…"),
+                        true,
+                        move |tx, _c| {
+                            let req_auth = probe_url_requires_auth(&url)?;
+                            let _ = tx.send(WorkerMsg::UrlAuthProbeResult {
+                                url,
+                                disk_number: dn,
+                                verify,
+                                eject,
+                                requires_auth: req_auth,
+                            });
+                            if req_auth {
+                                Ok(JobOutcome::Warning(
+                                    t(
+                                        lang,
+                                        "Link wymaga logowania HTTP — wpisz login i hasło obok pola URL, następnie kliknij ponownie „Zapisz z URL”.",
+                                        "URL requires HTTP login — enter username and password next to the URL field, then click 'Flash from URL' again.",
+                                    )
+                                    .to_string(),
+                                ))
+                            } else {
+                                Ok(JobOutcome::Success(
+                                    t(lang, "Link dostępny bez logowania.", "URL accessible without authentication.").to_string(),
+                                ))
+                            }
+                        },
+                    );
+                    return;
+                }
+
+                if !confirm_destructive(state, &d, "Zapis obrazu z URL") { return; }
                 let src = ImageSource::HttpUrl {
                     url,
                     username: if user.is_empty() { None } else { Some(user) },
                     password: if pass.is_empty() { None } else { Some(pass) },
                     bearer_token: None,
                 };
-                let dn = d.disk_number;
                 spawn_job(state, t(state.lang, "Pobieranie i zapis z URL…", "Streaming from URL…"), true, move |tx, cancel| {
                     let tx_p = tx.clone();
                     let tx_l = tx;
@@ -2244,7 +2315,7 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
 
             // ── Tab 2: Rufus ──
             ID_RUFUS_BROWSE => {
-                if let Some(p) = open_file_dialog(hwnd, "Obrazy ISO / IMG (*.iso;*.img)\0*.iso;*.img\0Wszystkie (*.*)\0*.*\0", t(state.lang, "Wybierz obraz ISO", "Select ISO image")) {
+                if let Some(p) = open_file_dialog(hwnd, "Obrazy ISO / ESD / IMG (*.iso;*.esd;*.img)\0*.iso;*.esd;*.img\0Wszystkie (*.*)\0*.*\0", t(state.lang, "Wybierz obraz ISO / ESD", "Select ISO / ESD image")) {
                     set_text(dlg(hwnd, ID_RUFUS_ISO), &p.to_string_lossy());
                     if let Ok(info) = inspect_iso_file(&p) {
                         set_text(dlg(hwnd, ID_RUFUS_INFO), &info.summary_text(state.lang.is_pl()).replace("\r\n", "  |  "));
@@ -2260,7 +2331,7 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
             ID_RUFUS_BTN_INSPECT => {
                 let raw = get_text(dlg(hwnd, ID_RUFUS_ISO));
                 let path = if raw.trim().is_empty() && !state.suppress_auto_open {
-                    let Some(p) = open_file_dialog(hwnd, "Obrazy ISO / IMG (*.iso;*.img)\0*.iso;*.img\0Wszystkie (*.*)\0*.*\0", t(state.lang, "Wybierz obraz ISO do analizy", "Select ISO to inspect")) else {
+                    let Some(p) = open_file_dialog(hwnd, "Obrazy ISO / ESD / IMG (*.iso;*.esd;*.img)\0*.iso;*.esd;*.img\0Wszystkie (*.*)\0*.*\0", t(state.lang, "Wybierz obraz ISO / ESD do analizy", "Select ISO / ESD to inspect")) else {
                         return;
                     };
                     set_text(dlg(hwnd, ID_RUFUS_ISO), &p.to_string_lossy());
@@ -2391,25 +2462,37 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 set_text(dlg(hwnd, ID_DL_URL), "");
                 state.dl_suggested_filename = None;
                 state.dl_expected_sha256 = None;
-                let st_txt = format!("{} {}…", t(state.lang, "Odpytywanie Microsoft (Fido) dla", "Querying Microsoft (Fido) for"), ver);
+                state.dl_expected_sha1 = None;
+                let st_txt = format!(
+                    "{} {}…",
+                    t(state.lang, "Pobieranie linku Microsoft MCT dla", "Querying Microsoft MCT catalog for"),
+                    ver
+                );
                 set_text(dlg(hwnd, ID_DL_STATUS), &st_txt);
                 let ver_owned = ver.to_string();
                 let lang = state.lang;
                 spawn_outcome_job(state, &st_txt, true, move |tx, _c| {
-                    match resolve_windows_iso_url_via_fido(&ver_owned, "Latest", "Home/Pro", lang_s, arch_s) {
-                        Ok(url) => {
-                            let fname = suggest_filename_from_url(&url, None);
+                    match resolve_microsoft_windows_media(&ver_owned, "Latest", "Home/Pro", lang_s, arch_s) {
+                        Ok(media) => {
+                            let tag = if media.is_esd {
+                                if media.expected_sha1.is_some() { " [ESD · SHA-1 ✓]" } else { " [ESD]" }
+                            } else {
+                                ""
+                            };
+                            let status = format!("{}: {}{}", t(lang, "Gotowy", "Ready"), media.suggested_filename, tag);
                             let _ = tx.send(WorkerMsg::ResolvedUrl {
-                                url,
-                                filename: fname.clone(),
-                                sha256: None,
-                                status: format!("{}: {}", t(lang, "Gotowy", "Ready"), fname),
+                                url: media.url,
+                                filename: media.suggested_filename.clone(),
+                                sha256: media.expected_sha256,
+                                sha1: media.expected_sha1,
+                                status,
                             });
                             Ok(JobOutcome::Success(format!(
-                                "{} {} ({})",
-                                t(lang, "Pobrano link Microsoft dla", "Resolved Microsoft URL for"),
+                                "{} {} ({} · {})",
+                                t(lang, "Gotowy link Microsoft dla", "Resolved Microsoft link for"),
                                 ver_owned,
-                                fname
+                                media.source_label,
+                                media.suggested_filename
                             )))
                         }
                         Err(e) if e.contains("Sentinel") => Ok(JobOutcome::Warning(e)),
@@ -2459,7 +2542,18 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                     return;
                 }
 
-                let fname = suggest_filename_from_url(&url, state.dl_suggested_filename.as_deref());
+                let raw_fname = suggest_filename_from_url(&url, state.dl_suggested_filename.as_deref());
+                let url_is_esd = url.split('?').next().unwrap_or(&url).to_ascii_lowercase().ends_with(".esd")
+                    || raw_fname.to_ascii_lowercase().ends_with(".esd");
+                let fname = if url_is_esd && state.is_admin {
+                    let stem = raw_fname
+                        .strip_suffix(".esd")
+                        .or_else(|| raw_fname.strip_suffix(".ESD"))
+                        .unwrap_or(&raw_fname);
+                    format!("{}.iso", stem)
+                } else {
+                    raw_fname
+                };
                 let out_path = if id == ID_DL_BTN_TO_VENTOY {
                     let Some(d) = require_disk(state) else { return };
                     let Some(dl) = d.ventoy_partition_letter.or_else(|| d.drive_letters.first().cloned()) else {
@@ -2471,7 +2565,7 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                     let Some(p) = save_file_dialog(
                         hwnd,
                         &fname,
-                        "Obrazy ISO / ZIP (*.iso;*.zip)\0*.iso;*.zip\0Wszystkie (*.*)\0*.*\0",
+                        "Obrazy ISO / ESD / ZIP (*.iso;*.esd;*.zip)\0*.iso;*.esd;*.zip\0Wszystkie (*.*)\0*.*\0",
                         t(state.lang, "Zapisz plik obrazu", "Save image file"),
                     ) else {
                         return;
@@ -2479,7 +2573,24 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                     p
                 };
 
+                let want_esd_to_iso = url_is_esd
+                    && out_path.to_string_lossy().to_ascii_lowercase().ends_with(".iso");
+                if want_esd_to_iso && !state.is_admin {
+                    msgbox(
+                        hwnd,
+                        "Microsoft ESD → ISO",
+                        t(
+                            state.lang,
+                            "Konwersja obrazu Microsoft .esd do .iso (DISM) wymaga uprawnień Administratora. Kliknij „Podnieś UAC” albo zapisz plik jako .esd (zakładka 3 obsługuje .esd bezpośrednio).",
+                            "Converting a Microsoft .esd image to .iso (DISM) requires Administrator privileges. Click 'Elevate UAC' or save it as .esd (Tab 3 supports .esd directly).",
+                        ),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                    return;
+                }
+
                 let exp_sha = state.dl_expected_sha256.clone();
+                let exp_sha1 = state.dl_expected_sha1.clone();
                 let auto_load = is_checked(dlg(hwnd, ID_DL_CHK_AUTOLOAD));
                 let is_ventoy = id == ID_DL_BTN_TO_VENTOY;
                 let lang = state.lang;
@@ -2488,21 +2599,51 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 spawn_outcome_job(state, &dl_lbl, false, move |tx, cancel| {
                     let tx_p = tx.clone();
                     let tx_l = tx.clone();
-                    let res = download_url_to_file(
+                    let dl_dest = if want_esd_to_iso {
+                        PathBuf::from(format!("{}.part.esd", out_path.display()))
+                    } else {
+                        out_path.clone()
+                    };
+                    let res = download_url_to_file_checked(
                         &url,
-                        &out_path,
+                        &dl_dest,
                         exp_sha.as_deref(),
+                        exp_sha1.as_deref(),
                         &cancel,
                         move |p| { let _ = tx_p.send(WorkerMsg::Progress(p)); },
                         move |l| { let _ = tx_l.send(WorkerMsg::Log(l)); },
                     )?;
                     if res.sha256_verified == Some(false) {
+                        if want_esd_to_iso { let _ = std::fs::remove_file(&dl_dest); }
                         return Ok(JobOutcome::Error(format!(
                             "{} ({})",
                             t(lang, "Niezgodna suma SHA-256 pobranego pliku!", "Downloaded file SHA-256 mismatch!"),
-                            out_path.display()
+                            dl_dest.display()
                         )));
                     }
+                    if res.sha1_verified == Some(false) {
+                        if want_esd_to_iso { let _ = std::fs::remove_file(&dl_dest); }
+                        return Ok(JobOutcome::Error(format!(
+                            "{} ({})",
+                            t(lang, "Niezgodna suma SHA-1 pobranego pliku Microsoft!", "Downloaded Microsoft file SHA-1 mismatch!"),
+                            dl_dest.display()
+                        )));
+                    }
+                    let final_bytes = if want_esd_to_iso {
+                        let tx_p2 = tx.clone();
+                        let tx_l2 = tx.clone();
+                        let iso_sz = convert_mct_esd_to_bootable_iso(
+                            &dl_dest,
+                            &out_path,
+                            &cancel,
+                            move |p| { let _ = tx_p2.send(WorkerMsg::Progress(p)); },
+                            move |l| { let _ = tx_l2.send(WorkerMsg::Log(l)); },
+                        )?;
+                        let _ = std::fs::remove_file(&dl_dest);
+                        iso_sz
+                    } else {
+                        res.bytes_written
+                    };
                     if is_ventoy {
                         let _ = tx.send(WorkerMsg::RefreshVentoyList);
                     }
@@ -2511,13 +2652,15 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                     }
                     let sha_note = if res.sha256_verified == Some(true) {
                         " (SHA-256 ✓)"
+                    } else if res.sha1_verified == Some(true) {
+                        if want_esd_to_iso { " (SHA-1 ✓ → ISO)" } else { " (SHA-1 ✓)" }
                     } else {
                         ""
                     };
                     Ok(JobOutcome::Success(format!(
                         "{} {} → {}{}",
                         t(lang, "Pobrano", "Downloaded"),
-                        format_bytes(res.bytes_written),
+                        format_bytes(final_bytes),
                         out_path.display(),
                         sha_note
                     )))
@@ -2818,54 +2961,50 @@ fn paint_window_double_buffered(hwnd: HWND) {
                 DT_LEFT,
             );
 
-            // 3. Hardware target strip
-            let hw_rc = RECT { left: 0, top: s(dpi, 50), right: w, bottom: s(dpi, 96) };
-            fill_rect_color(mem_dc, &hw_rc, CLR_HWBAR_BG);
-            let hw_div = RECT { left: 0, top: s(dpi, 95), right: w, bottom: s(dpi, 96) };
-            fill_rect_color(mem_dc, &hw_div, CLR_BORDER);
-            let badge_rc = RECT { left: s(dpi, 14), top: s(dpi, 62), right: s(dpi, 104), bottom: s(dpi, 84) };
-            draw_rounded_box(mem_dc, &badge_rc, s(dpi, 6), CLR_BADGE_USB, CLR_BADGE_USB, 1);
-            draw_text_in(mem_dc, &badge_rc, t(lang, "NOŚNIK USB", "USB DRIVE"), st.font_badge, CLR_WHITE, DT_CENTER);
+            // 3. Framed Target Drive box (explicitly labeled as operation destination)
+            draw_target_drive_frame(mem_dc, dpi, lang.is_pl(), st.font_badge, st.font_bold, st.font_sub);
 
-            // 4. Active tab step cards
+            // 4. Active tab step cards (all shifted down by TOP_SHIFT)
+            let ys = TOP_SHIFT;
             match tab {
                 0 => {
-                    draw_step_card(mem_dc, dpi, 14, 150, 992, 142, &k(1), accent, t(lang, "Wybierz źródło obrazu", "Select image source"), t(lang, "Plik lokalny lub bezpośredni link HTTP/HTTPS", "Local file or direct HTTP/HTTPS URL"), st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 14, 300, 992, 96, &k(2), accent, t(lang, "Opcje zapisu i start", "Write options & start"), t(lang, "Sprawdza poprawność danych po zapisie na USB", "Verifies data integrity after writing to USB"), st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 14, 404, 992, 106, &k(3), accent, t(lang, "Klonowanie i kopia zapasowa nośnika", "Drive cloning & backup"), t(lang, "Przekopiuj pendrive lub zapisz jako .img.gz", "Clone a drive or save it as .img.gz"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 150 + ys, 992, 142, &k(1), accent, t(lang, "Wybierz źródło obrazu", "Select image source"), t(lang, "Plik lokalny lub link HTTP/HTTPS", "Local file or HTTP/HTTPS URL"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 300 + ys, 992, 96, &k(2), accent, t(lang, "Opcje zapisu i start", "Write options & start"), t(lang, "Zapisuje na wybrany dysk docelowy", "Writes to the selected target drive"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 404 + ys, 992, 106, &k(3), accent, t(lang, "Klonowanie i kopia zapasowa nośnika", "Drive cloning & backup"), t(lang, "Przekopiuj pendrive lub zapisz jako .img.gz", "Clone a drive or save it as .img.gz"), st.font_badge, st.font_title, st.font_sub);
                 }
                 1 => {
-                    draw_step_card(mem_dc, dpi, 14, 150, 992, 124, &k(1), accent, t(lang, "Przygotuj nośnik Ventoy", "Prepare Ventoy drive"), t(lang, "Po instalacji wystarczy kopiować pliki ISO", "After install, just copy ISO files to the drive"), st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 14, 282, 548, 228, &k(2), accent, t(lang, "Obrazy na pendrive'ie", "Images on USB drive"), "", st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 572, 282, 434, 228, &k(3), accent, t(lang, "Opcje startowe (ventoy.json)", "Boot options (ventoy.json)"), "", st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 150 + ys, 992, 124, &k(1), accent, t(lang, "Przygotuj nośnik Ventoy", "Prepare Ventoy drive"), t(lang, "Po instalacji wystarczy kopiować pliki ISO", "After install, just copy ISO files to the drive"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 282 + ys, 548, 228, &k(2), accent, t(lang, "Obrazy na pendrive'ie", "Images on USB drive"), "", st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 572, 282 + ys, 434, 228, &k(3), accent, t(lang, "Opcje startowe (ventoy.json)", "Boot options (ventoy.json)"), "", st.font_badge, st.font_title, st.font_sub);
                 }
                 2 => {
-                    draw_step_card(mem_dc, dpi, 14, 150, 992, 108, &k(1), accent, t(lang, "Wybierz obraz ISO", "Select ISO image"), t(lang, "Rozpoznaje Windows, Linux oraz pliki powyżej 4 GB", "Detects Windows, Linux & files over 4 GB"), st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 14, 266, 992, 142, &k(2), accent, t(lang, "Tryb i parametry zapisu", "Mode & partition options"), t(lang, "Pola dopasowują się automatycznie do trybu", "Fields adapt automatically to selected mode"), st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 14, 416, 992, 94, &k(3), accent, t(lang, "Uruchom zapis", "Start writing"), t(lang, "Wymaga potwierdzenia wybranego nośnika USB", "Prompts confirmation of the selected USB drive"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 150 + ys, 992, 108, &k(1), accent, t(lang, "Wybierz obraz ISO", "Select ISO image"), t(lang, "Rozpoznaje Windows, Linux oraz pliki powyżej 4 GB", "Detects Windows, Linux & files over 4 GB"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 266 + ys, 992, 142, &k(2), accent, t(lang, "Tryb i parametry zapisu", "Mode & partition options"), t(lang, "Pola dopasowują się automatycznie do trybu", "Fields adapt automatically to selected mode"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 416 + ys, 992, 94, &k(3), accent, t(lang, "Uruchom zapis", "Start writing"), t(lang, "Wymaga potwierdzenia wybranego nośnika USB", "Prompts confirmation of the selected USB drive"), st.font_badge, st.font_title, st.font_sub);
                 }
                 3 => {
-                    draw_step_card(mem_dc, dpi, 14, 150, 560, 360, &k(1), accent, t(lang, "Opcje instalatora Windows", "Windows setup options"), "", st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 584, 150, 422, 360, t(lang, "PODGLĄD", "PREVIEW"), accent, "autounattend.xml", "", st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 150 + ys, 560, 360, &k(1), accent, t(lang, "Opcje instalatora Windows", "Windows setup options"), "", st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 584, 150 + ys, 422, 360, t(lang, "PODGLĄD", "PREVIEW"), accent, "autounattend.xml", "", st.font_badge, st.font_title, st.font_sub);
                 }
                 4 => {
-                    draw_step_card(mem_dc, dpi, 14, 150, 992, 78, "1A", accent, t(lang, "Oficjalny Windows 11 / 10 lub UEFI Shell", "Official Windows 11 / 10 or UEFI Shell"), t(lang, "Bezpośredni link z serwerów Microsoft", "Direct link from Microsoft servers"), st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 14, 236, 992, 152, "1B", accent, t(lang, "Lub wybierz system Linux / narzędziowy", "Or pick a Linux / rescue system"), t(lang, "Kliknij — uzupełni URL · dwuklik — pobierze", "Click fills URL · double-click downloads"), st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 14, 396, 992, 114, &k(2), accent, t(lang, "Pobierz obraz", "Download image"), t(lang, "Zapisz na dysk albo prosto na pendrive Ventoy", "Save locally or directly onto Ventoy USB"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 150 + ys, 992, 78, "1A", accent, t(lang, "Oficjalny Windows 11 / 10 lub UEFI Shell", "Official Windows 11 / 10 or UEFI Shell"), t(lang, "Katalog Microsoft MCT (bezpośredni ESD + SHA-1)", "Microsoft MCT catalog (direct ESD + SHA-1)"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 236 + ys, 992, 152, "1B", accent, t(lang, "Lub wybierz system Linux / narzędziowy", "Or pick a Linux / rescue system"), t(lang, "Kliknij — uzupełni URL · dwuklik — pobierze", "Click fills URL · double-click downloads"), st.font_badge, st.font_title, st.font_sub);
+                    draw_step_card(mem_dc, dpi, 14, 396 + ys, 992, 114, &k(2), accent, t(lang, "Pobierz obraz", "Download image"), t(lang, "Zapisz na dysk albo prosto na pendrive Ventoy", "Save locally or directly onto Ventoy USB"), st.font_badge, st.font_title, st.font_sub);
                 }
                 _ => {
                     match st.diag_subtab {
                         0 => {
-                            draw_step_card(mem_dc, dpi, 14, 182, 992, 328, "INFO", accent, t(lang, "Stan dysku i S.M.A.R.T. (CrystalDiskInfo)", "Drive health & S.M.A.R.T. (CrystalDiskInfo)"), t(lang, "NVMe Identify / Log 02h · ATA SMART · Storage IOCTL", "NVMe Identify / Log 02h · ATA SMART · Storage IOCTL"), st.font_badge, st.font_title, st.font_sub);
-                            draw_smart_summary_strip(mem_dc, dpi, st.smart_report.as_ref(), lang.is_pl(), st.font_badge, st.font_title, st.font_sub, st.font_bold);
+                            let src_lbl = st.smart_report.as_ref().map(|r| r.smart_source.as_str()).unwrap_or("");
+                            draw_step_card(mem_dc, dpi, 14, 182 + ys, 992, 328, "INFO", accent, t(lang, "Stan i parametry dysku", "Drive health & telemetry"), src_lbl, st.font_badge, st.font_title, st.font_sub);
+                            draw_smart_dashboard(mem_dc, dpi, st.smart_report.as_ref(), lang.is_pl(), st.font_badge, st.font_title, st.font_sub, st.font_bold, st.font_mono);
                         }
                         1 => {
-                            draw_step_card(mem_dc, dpi, 14, 182, 992, 328, "MARK", accent, t(lang, "Benchmark prędkości I/O (CrystalDiskMark)", "I/O Speed Benchmark (CrystalDiskMark)"), t(lang, "Direct I/O (NO_BUFFERING) + Windows IOCP Overlapped", "Direct I/O (NO_BUFFERING) + Windows IOCP Overlapped"), st.font_badge, st.font_title, st.font_sub);
+                            draw_step_card(mem_dc, dpi, 14, 182 + ys, 992, 328, "MARK", accent, t(lang, "Benchmark prędkości I/O", "I/O Speed Benchmark"), t(lang, "Direct I/O (NO_BUFFERING) + IOCP", "Direct I/O (NO_BUFFERING) + IOCP"), st.font_badge, st.font_title, st.font_sub);
                             draw_diskmark_bars(mem_dc, dpi, st.mark_report.as_ref(), st.busy, st.anim_tick, lang.is_pl(), st.font_badge, st.font_sub, st.font_bold);
                         }
                         _ => {
-                            draw_step_card(mem_dc, dpi, 14, 182, 992, 192, &k(1), accent, t(lang, "Sprawdź sumę kontrolną pliku", "Verify file checksum"), t(lang, "Wklej oczekiwany hash — wynik aktualizuje się od razu", "Paste expected hash for instant match check"), st.font_badge, st.font_title, st.font_sub);
-                            draw_step_card(mem_dc, dpi, 14, 382, 992, 128, &k(2), accent, t(lang, "Diagnostyka i naprawa nośnika USB", "USB diagnostics & restore"), t(lang, "Skan odczytu jest bezpieczny; test zapisu czyści dysk", "Read scan is safe; write test erases the drive"), st.font_badge, st.font_title, st.font_sub);
+                            draw_step_card(mem_dc, dpi, 14, 182 + ys, 992, 192, &k(1), accent, t(lang, "Sprawdź sumę kontrolną pliku", "Verify file checksum"), t(lang, "Wklej oczekiwany hash — wynik aktualizuje się od razu", "Paste expected hash for instant match check"), st.font_badge, st.font_title, st.font_sub);
+                            draw_step_card(mem_dc, dpi, 14, 382 + ys, 992, 128, &k(2), accent, t(lang, "Diagnostyka i naprawa nośnika USB", "USB diagnostics & restore"), t(lang, "Skan odczytu jest bezpieczny; test zapisu czyści dysk", "Read scan is safe; write test erases the drive"), st.font_badge, st.font_title, st.font_sub);
                         }
                     }
                 }
@@ -2906,12 +3045,14 @@ fn paint_window_double_buffered(hwnd: HWND) {
 }
 
 fn poll_worker_messages() {
+    let mut refresh_v = false;
+    let mut repaint_prog = false;
+    let mut repaint_dock = false;
+    let mut continue_url_flash: Option<(String, u32, bool, bool)> = None;
+
     APP.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(state) = guard.as_mut() else { return };
-        let mut refresh_v = false;
-        let mut repaint_prog = false;
-        let mut repaint_dock = false;
 
         let mut repaint_anim = false;
         if state.busy {
@@ -2949,7 +3090,6 @@ fn poll_worker_messages() {
                     render_hash_output(state);
                 }
                 WorkerMsg::SmartReport(rep) => {
-                    set_text(dlg(state.hwnd, ID_SMART_EDIT_TABLE), &rep.format_table_text(state.lang.is_pl()));
                     state.smart_report = Some(rep);
                     unsafe { InvalidateRect(state.hwnd, null(), 0) };
                 }
@@ -2957,15 +3097,31 @@ fn poll_worker_messages() {
                     set_text(dlg(state.hwnd, ID_MARK_EDIT_OUT), &rep.format_table_text(state.lang.is_pl()));
                     state.mark_report = Some(rep);
                     if state.active_tab == 5 && state.diag_subtab == 1 {
-                        let brc = RECT { left: s(state.dpi, 26), top: s(state.dpi, 282), right: s(state.dpi, 996), bottom: s(state.dpi, 454) };
+                        let brc = RECT { left: s(state.dpi, 26), top: s(state.dpi, 298), right: s(state.dpi, 996), bottom: s(state.dpi, 470) };
                         unsafe { InvalidateRect(state.hwnd, &brc, 0) };
                     }
                 }
-                WorkerMsg::ResolvedUrl { url, filename, sha256, status } => {
+                WorkerMsg::ResolvedUrl { url, filename, sha256, sha1, status } => {
                     set_text(dlg(state.hwnd, ID_DL_URL), &url);
                     set_text(dlg(state.hwnd, ID_DL_STATUS), &status);
                     state.dl_suggested_filename = Some(filename);
                     state.dl_expected_sha256 = sha256;
+                    state.dl_expected_sha1 = sha1;
+                }
+                WorkerMsg::UrlAuthProbeResult { url, disk_number, verify, eject, requires_auth } => {
+                    if requires_auth {
+                        state.pending_url_flash = None;
+                        state.etcher_auth_visible = true;
+                        layout_etcher_url_row(state.hwnd, state.dpi, true, state.active_tab == 0);
+                        unsafe {
+                            let u = dlg(state.hwnd, ID_ETCHER_AUTH_USER);
+                            if !u.is_null() {
+                                SetFocus(u);
+                            }
+                        }
+                    } else {
+                        state.pending_url_flash = Some((url, disk_number, verify, eject));
+                    }
                 }
                 WorkerMsg::DownloadedIso(path) => {
                     let s_path = path.to_string_lossy().to_string();
@@ -2995,8 +3151,12 @@ fn poll_worker_messages() {
                                 set_text(dlg(state.hwnd, ID_DL_STATUS), &summary);
                             }
                             append_log(state, &format!("OK: {}", summary));
+                            if let Some(next_flash) = state.pending_url_flash.take() {
+                                continue_url_flash = Some(next_flash);
+                            }
                         }
                         JobOutcome::Cancelled(summary) => {
+                            state.pending_url_flash = None;
                             state.progress_visual = ProgressVisual::Cancelled(last_pct);
                             set_text(state.lbl_status, &format!("■ {}", summary));
                             if state.active_tab == 4 {
@@ -3058,6 +3218,35 @@ fn poll_worker_messages() {
             refresh_disks_ui(state);
         }
     });
+
+    if let Some((url, disk_number, verify, eject)) = continue_url_flash {
+        APP.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else { return };
+            let Some(state) = guard.as_mut() else { return };
+            let Some(d) = state.disks.iter().find(|x| x.disk_number == disk_number).cloned() else { return };
+            if !confirm_destructive(state, &d, "Zapis obrazu z URL") {
+                return;
+            }
+            let src = ImageSource::HttpUrl {
+                url,
+                username: None,
+                password: None,
+                bearer_token: None,
+            };
+            spawn_job(state, t(state.lang, "Pobieranie i zapis z URL…", "Streaming from URL…"), true, move |tx, cancel| {
+                let tx_p = tx.clone();
+                let tx_l = tx;
+                let res = flash_to_targets(
+                    &src,
+                    &EtcherOptions { target_disks: vec![disk_number], verify_after_write: verify, auto_eject: eject },
+                    &cancel,
+                    move |p| { let _ = tx_p.send(WorkerMsg::Progress(p)); },
+                    move |l| { let _ = tx_l.send(WorkerMsg::Log(l)); },
+                )?;
+                Ok(format!("Zapisano z URL: {} ({:.1}s)", format_bytes(res.total_bytes_written), res.elapsed_secs))
+            });
+        });
+    }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -3274,6 +3463,29 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
     });
     pump_messages(20);
 
+    // 0. Tab 1 cleanup checks: multi-USB removed & auth inputs hidden by default
+    handle_command(hwnd, ID_NAV_TAB_0, 0);
+    if !dlg(hwnd, 207).is_null() {
+        return Err("TEST 0A FAILED: Multi-USB checkbox (207) should be removed".to_string());
+    }
+    let auth_hidden = unsafe {
+        IsWindowVisible(dlg(hwnd, ID_ETCHER_AUTH_USER)) == 0
+            && IsWindowVisible(dlg(hwnd, ID_ETCHER_AUTH_PASS)) == 0
+    };
+    if !auth_hidden {
+        return Err("TEST 0B FAILED: Etcher HTTP auth inputs must be hidden by default".to_string());
+    }
+    let public_probe = probe_url_requires_auth(
+        "https://github.com/pbatard/UEFI-Shell/releases/download/26H2/UEFI-Shell-2.2-26H2-RELEASE.iso",
+    )?;
+    if public_probe {
+        return Err("TEST 0C FAILED: Public GitHub URL unexpectedly reported auth required".to_string());
+    }
+    println!("[PASS] 0  Tab 1 cleanup (no multi-USB, auth hidden by default, public probe=false)");
+
+    // Switch to Tab 5 Downloader
+    handle_command(hwnd, ID_NAV_TAB_4, 0);
+
     // 1. Tab 5 Catalog Click (LBN_SELCHANGE) — direct entry (Arch Linux = index 5) & dynamic entry (Ubuntu Desktop = index 0)
     unsafe { SendMessageW(dlg(hwnd, ID_DL_LIST_CATALOG), LB_SETCURSEL, 5, 0) };
     handle_command(hwnd, ID_DL_LIST_CATALOG, LBN_SELCHANGE);
@@ -3307,7 +3519,7 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
     }
     println!("[PASS] 2A Tab 5 Fido resolved UEFI Shell 2.2: {}", uefi_fido_url);
 
-    // 2B. Tab 5 Windows 11 Fido (must return official MS URL OR clear Sentinel message, never stale URL)
+    // 2B. Tab 5 Windows 11 & Windows 10 official Microsoft MCT resolution (real direct ESD + SHA-1)
     unsafe {
         SendMessageW(dlg(hwnd, ID_DL_WIN_VER), CB_SETCURSEL, 0, 0); // Windows 11
         SendMessageW(dlg(hwnd, ID_DL_WIN_LANG), CB_SETCURSEL, 0, 0); // Polish
@@ -3316,17 +3528,31 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
     handle_command(hwnd, ID_DL_WIN_VER, CBN_SELCHANGE);
     handle_command(hwnd, ID_DL_BTN_FIDO, 0);
     if !wait_until_idle(45) {
-        return Err("TEST 2B FAILED: Windows 11 Fido resolution timed out".to_string());
+        return Err("TEST 2B FAILED: Windows 11 MCT resolution timed out".to_string());
     }
     let win_url = get_text(dlg(hwnd, ID_DL_URL));
-    let dl_st = get_text(dlg(hwnd, ID_DL_STATUS));
-    if win_url.starts_with("https://software.download.prss.microsoft.com/") {
-        println!("[PASS] 2B Tab 5 Fido resolved official Microsoft Windows 11 PL URL");
-    } else if win_url.is_empty() && dl_st.contains("Sentinel") {
-        println!("[PASS] 2B Tab 5 Fido handled Microsoft Sentinel limit cleanly (URL cleared + clear message)");
-    } else {
-        return Err(format!("TEST 2B FAILED: Unexpected state url='{}' status='{}'", win_url, dl_st));
+    let win_sha1 = APP.with(|cell| cell.borrow().as_ref().unwrap().dl_expected_sha1.clone());
+    if !win_url.contains("dl.delivery.mp.microsoft.com/") || !win_url.to_ascii_lowercase().ends_with(".esd") {
+        return Err(format!("TEST 2B FAILED: Unexpected Win11 URL '{}'", win_url));
     }
+    if win_sha1.as_deref().map(|h| h.len()).unwrap_or(0) != 40 {
+        return Err("TEST 2B FAILED: Missing SHA-1 for Windows 11 MCT ESD".to_string());
+    }
+    println!("[PASS] 2B Tab 5 Windows 11 PL x64 resolved via Microsoft MCT (ESD + SHA-1)");
+
+    unsafe {
+        SendMessageW(dlg(hwnd, ID_DL_WIN_VER), CB_SETCURSEL, 1, 0); // Windows 10
+    }
+    handle_command(hwnd, ID_DL_WIN_VER, CBN_SELCHANGE);
+    handle_command(hwnd, ID_DL_BTN_FIDO, 0);
+    if !wait_until_idle(45) {
+        return Err("TEST 2C FAILED: Windows 10 MCT resolution timed out".to_string());
+    }
+    let w10_url = get_text(dlg(hwnd, ID_DL_URL));
+    if !w10_url.contains("dl.delivery.mp.microsoft.com/") || !w10_url.to_ascii_lowercase().ends_with(".esd") {
+        return Err(format!("TEST 2C FAILED: Unexpected Win10 URL '{}'", w10_url));
+    }
+    println!("[PASS] 2C Tab 5 Windows 10 PL x64 resolved via Microsoft MCT (ESD + SHA-1)");
 
     // 3. Real binary download test (UEFI Shell 2.2 ~21 MB) + auto-load into Etcher/Rufus
     let tmp_iso = std::env::temp_dir().join("omniflash_ui_test_uefi.iso");
@@ -3409,15 +3635,21 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
     }
     println!("[PASS] 6  Tab 6 streaming multi-hash + live match/mismatch verdict OK");
 
-    // 7. Tab 6 sub-tab 0: S.M.A.R.T. & Disk Info live read
+    // 7. Tab 6 sub-tab 0: S.M.A.R.T. & Disk Info redesigned visual report
     handle_command(hwnd, ID_DIAG_SUB_SMART, 0);
     handle_command(hwnd, ID_SMART_BTN_REFRESH, 0);
     pump_messages(10);
-    let smart_tbl = get_text(dlg(hwnd, ID_SMART_EDIT_TABLE));
-    if smart_tbl.trim().is_empty() {
-        return Err("TEST 7 FAILED: S.M.A.R.T. table is empty".to_string());
+    let smart_ok = APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|st| st.smart_report.as_ref())
+            .map(|r| r.size_bytes > 0 && !r.model.is_empty())
+            .unwrap_or(false)
+    });
+    if !smart_ok {
+        return Err("TEST 7 FAILED: S.M.A.R.T. report not populated".to_string());
     }
-    println!("[PASS] 7  Tab 6 S.M.A.R.T. & Disk Info loaded ({} chars)", smart_tbl.len());
+    println!("[PASS] 7  Tab 6 redesigned S.M.A.R.T. dashboard loaded live disk telemetry");
 
     // 8. Tab 6 sub-tab 1: Real IOCP Speed Benchmark (64 MiB, 1 pass, 1s, RealWorld)
     handle_command(hwnd, ID_DIAG_SUB_MARK, 0);

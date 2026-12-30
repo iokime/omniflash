@@ -1,3 +1,4 @@
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -12,6 +13,19 @@ use super::etcher::FlashProgress;
 use crate::payloads::ensure_fido_path;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MCT_WIN11_CATALOG_URL: &str = "https://go.microsoft.com/fwlink/?LinkId=2156292";
+const MCT_WIN10_CATALOG_URL: &str = "https://go.microsoft.com/fwlink/?LinkId=841361";
+
+#[derive(Debug, Clone)]
+pub struct ResolvedMicrosoftMedia {
+    pub url: String,
+    pub suggested_filename: String,
+    pub expected_sha1: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub is_esd: bool,
+    pub source_label: String,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum CatalogSource {
@@ -49,6 +63,8 @@ pub struct DownloadResult {
     pub bytes_written: u64,
     pub sha256: String,
     pub sha256_verified: Option<bool>,
+    pub sha1: String,
+    pub sha1_verified: Option<bool>,
 }
 
 /// Curated official HTTPS catalog with evergreen SHA256SUMS resolution for moving point-releases.
@@ -236,6 +252,204 @@ fn resolve_from_sha256sums(
     })
 }
 
+fn extract_xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let s = block.find(&open)? + open.len();
+    let e = block[s..].find(&close)? + s;
+    Some(block[s..e].trim())
+}
+
+/// Pure-Rust parser for Microsoft Media Creation Tool `products.xml` catalog files.
+pub fn parse_mct_products_xml(
+    xml: &str,
+    lang_code: &str,
+    arch: &str,
+) -> Result<ResolvedMicrosoftMedia, String> {
+    let want_lang = lang_code.to_ascii_lowercase();
+    let want_arch = if arch.eq_ignore_ascii_case("arm64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+
+    let mut fallback_match: Option<ResolvedMicrosoftMedia> = None;
+    let mut pos = 0usize;
+    while let Some(rel_start) = xml[pos..].find("<File ") {
+        let start = pos + rel_start;
+        let Some(rel_end) = xml[start..].find("</File>") else {
+            break;
+        };
+        let end = start + rel_end + "</File>".len();
+        let block = &xml[start..end];
+        pos = end;
+
+        let Some(lc) = extract_xml_tag(block, "LanguageCode") else { continue };
+        let Some(ar) = extract_xml_tag(block, "Architecture") else { continue };
+        let Some(fp) = extract_xml_tag(block, "FilePath") else { continue };
+        let Some(fname) = extract_xml_tag(block, "FileName") else { continue };
+        let sha1 = extract_xml_tag(block, "Sha1").map(|s| s.to_ascii_lowercase());
+
+        if !lc.eq_ignore_ascii_case(&want_lang) || !ar.eq_ignore_ascii_case(want_arch) {
+            continue;
+        }
+        let fp_clean = fp.replace("&amp;", "&");
+        let fp_low = fp_clean.to_ascii_lowercase();
+        if !(fp_low.starts_with("http://") || fp_low.starts_with("https://"))
+            || !fp_low.contains(".microsoft.com/")
+        {
+            continue;
+        }
+        let is_consumer = fname.to_ascii_uppercase().contains("CLIENTCONSUMER_RET")
+            || fname.to_ascii_uppercase().contains("CLIENTCOMBINED_RET");
+        let candidate = ResolvedMicrosoftMedia {
+            url: fp_clean,
+            suggested_filename: fname.to_string(),
+            expected_sha1: sha1.filter(|h| h.len() == 40),
+            expected_sha256: None,
+            is_esd: fname.to_ascii_lowercase().ends_with(".esd"),
+            source_label: "Microsoft MCT".to_string(),
+        };
+        if is_consumer {
+            return Ok(candidate);
+        }
+        if fallback_match.is_none() {
+            fallback_match = Some(candidate);
+        }
+    }
+
+    fallback_match.ok_or_else(|| {
+        format!(
+            "Nie znaleziono oficjalnego obrazu Microsoft dla języka '{}' i architektury '{}'.",
+            lang_code, want_arch
+        )
+    })
+}
+
+fn lang_name_to_mct_code(language: &str) -> &'static str {
+    let low = language.to_ascii_lowercase();
+    if low.starts_with("pol") || low == "pl" || low == "pl-pl" {
+        "pl-pl"
+    } else if low.starts_with("ger") || low.starts_with("niem") || low == "de" || low == "de-de" {
+        "de-de"
+    } else {
+        "en-us"
+    }
+}
+
+/// Resolve an official retail Windows 11/10 ESD directly from Microsoft's public Media Creation Tool
+/// catalog (`go.microsoft.com/fwlink` `.cab` → `expand.exe` → `products.xml`).
+/// Completely avoids Microsoft's web-form Sentinel bot-gate and includes official SHA-1 integrity hash.
+pub fn resolve_microsoft_mct_esd(
+    win_version: &str,
+    language: &str,
+    arch: &str,
+) -> Result<ResolvedMicrosoftMedia, String> {
+    let (catalog_url, ver_tag) = if win_version == "10" {
+        (MCT_WIN10_CATALOG_URL, "10")
+    } else {
+        (MCT_WIN11_CATALOG_URL, "11")
+    };
+
+    let cache_dir = std::env::temp_dir().join("omniflash-mct-cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {}", e))?;
+    let cab_path = cache_dir.join(format!("products-win{}.cab", ver_tag));
+    let xml_path = cache_dir.join(format!("products-win{}.xml", ver_tag));
+
+    let cache_fresh = xml_path
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|age| age.as_secs() < 3600)
+        .unwrap_or(false)
+        && xml_path.metadata().map(|m| m.len() > 1024).unwrap_or(false);
+
+    if !cache_fresh {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(25))
+            .build();
+        let resp = agent
+            .get(catalog_url)
+            .set("User-Agent", "OmniFlash/1.4")
+            .call()
+            .map_err(|e| format!("Błąd pobierania katalogu Microsoft MCT (Win{}): {}", ver_tag, e))?;
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Błąd odczytu katalogu CAB: {}", e))?;
+        if bytes.len() < 256 || &bytes[..4] != b"MSCF" {
+            return Err("Pobrany katalog Microsoft nie jest poprawnym plikiem CAB.".to_string());
+        }
+        std::fs::write(&cab_path, &bytes).map_err(|e| format!("Zapis CAB: {}", e))?;
+
+        let _ = std::fs::remove_file(&xml_path);
+        let out = Command::new("expand.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg(&cab_path)
+            .arg(&xml_path)
+            .output()
+            .map_err(|e| format!("Nie udało się uruchomić expand.exe: {}", e))?;
+        if !out.status.success() || !xml_path.is_file() {
+            return Err(format!(
+                "expand.exe nie wypakował products.xml (kod {:?}).",
+                out.status.code()
+            ));
+        }
+    }
+
+    let xml = std::fs::read_to_string(&xml_path)
+        .map_err(|e| format!("Błąd odczytu {}: {}", xml_path.display(), e))?;
+    parse_mct_products_xml(&xml, lang_name_to_mct_code(language), arch)
+}
+
+/// Primary entry point for Tab 5 Microsoft/UEFI resolution.
+/// Uses Microsoft's official Media Creation Tool catalog for Windows 11/10 (fast, reliable, SHA-1 verified),
+/// with Fido.ps1 kept for UEFI Shell 2.2 or fallback if the MCT catalog is unreachable.
+pub fn resolve_microsoft_windows_media(
+    win_version: &str,
+    release: &str,
+    edition: &str,
+    language: &str,
+    arch: &str,
+) -> Result<ResolvedMicrosoftMedia, String> {
+    if win_version.to_ascii_lowercase().starts_with("uefi") {
+        let url = resolve_windows_iso_url_via_fido(win_version, release, edition, language, arch)?;
+        let fname = suggest_filename_from_url(&url, None);
+        return Ok(ResolvedMicrosoftMedia {
+            url,
+            suggested_filename: fname,
+            expected_sha1: None,
+            expected_sha256: None,
+            is_esd: false,
+            source_label: "GitHub (pbatard/UEFI-Shell)".to_string(),
+        });
+    }
+
+    match resolve_microsoft_mct_esd(win_version, language, arch) {
+        Ok(media) => Ok(media),
+        Err(mct_err) => {
+            // Fallback to Fido.ps1 if MCT catalog endpoint fails unexpectedly
+            match resolve_windows_iso_url_via_fido(win_version, release, edition, language, arch) {
+                Ok(url) => {
+                    let fname = suggest_filename_from_url(&url, None);
+                    let is_esd = fname.to_ascii_lowercase().ends_with(".esd");
+                    Ok(ResolvedMicrosoftMedia {
+                        url,
+                        suggested_filename: fname,
+                        expected_sha1: None,
+                        expected_sha256: None,
+                        is_esd,
+                        source_label: "Microsoft (Fido)".to_string(),
+                    })
+                }
+                Err(fido_err) => Err(format!("{} | Fallback Fido: {}", mct_err, fido_err)),
+            }
+        }
+    }
+}
+
 /// Resolve an official retail Windows 11/10 or UEFI Shell ISO URL via embedded `Fido.ps1`.
 pub fn resolve_windows_iso_url_via_fido(
     win_version: &str, // "11", "10", or "UEFI Shell 2.2"
@@ -335,6 +549,24 @@ pub fn download_url_to_file<F, L>(
     dest_path: &Path,
     expected_sha256: Option<&str>,
     cancel: &Arc<AtomicBool>,
+    on_progress: F,
+    on_log: L,
+) -> Result<DownloadResult, String>
+where
+    F: FnMut(FlashProgress),
+    L: FnMut(String),
+{
+    download_url_to_file_checked(url, dest_path, expected_sha256, None, cancel, on_progress, on_log)
+}
+
+/// Stream-download an HTTP/HTTPS ISO/ESD/ZIP image to `dest_path`, rejecting HTML error pages,
+/// using `Wget/1.21.4` UA for SourceForge mirrors, and verifying optional SHA-256 and/or SHA-1.
+pub fn download_url_to_file_checked<F, L>(
+    url: &str,
+    dest_path: &Path,
+    expected_sha256: Option<&str>,
+    expected_sha1: Option<&str>,
+    cancel: &Arc<AtomicBool>,
     mut on_progress: F,
     mut on_log: L,
 ) -> Result<DownloadResult, String>
@@ -346,7 +578,7 @@ where
     let user_agent = if url.to_ascii_lowercase().contains("sourceforge.net") {
         "Wget/1.21.4"
     } else {
-        "OmniFlash/1.1"
+        "OmniFlash/1.4"
     };
 
     let agent = ureq::AgentBuilder::new()
@@ -364,7 +596,7 @@ where
         .to_ascii_lowercase();
     if content_type.starts_with("text/html") {
         return Err(format!(
-            "Serwer zwrócił stronę HTML ({}) zamiast pliku obrazu ISO.",
+            "Serwer zwrócił stronę HTML ({}) zamiast pliku obrazu.",
             content_type
         ));
     }
@@ -380,7 +612,8 @@ where
         .map_err(|e| format!("Nie można utworzyć {}: {}", dest_path.display(), e))?;
     let mut reader = resp.into_reader();
     let mut buf = vec![0u8; 512 * 1024];
-    let mut hasher = Sha256::new();
+    let mut sha256_hasher = Sha256::new();
+    let mut sha1_hasher = Sha1::new();
     let mut done = 0u64;
     let start = Instant::now();
     let mut last = Instant::now();
@@ -403,10 +636,11 @@ where
             if trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html") {
                 drop(out);
                 let _ = std::fs::remove_file(dest_path);
-                return Err("Pobrano stronę HTML zamiast pliku obrazu ISO.".to_string());
+                return Err("Pobrano stronę HTML zamiast pliku obrazu.".to_string());
             }
         }
-        hasher.update(&buf[..n]);
+        sha256_hasher.update(&buf[..n]);
+        sha1_hasher.update(&buf[..n]);
         out.write_all(&buf[..n])
             .map_err(|e| format!("Błąd zapisu pliku: {}", e))?;
         done += n as u64;
@@ -423,7 +657,7 @@ where
                 _ => (None, None),
             };
             on_progress(FlashProgress {
-                phase: "Pobieranie obrazu ISO".to_string(),
+                phase: "Pobieranie obrazu".to_string(),
                 bytes_done: done,
                 bytes_total: total,
                 speed_mb_s: mb_s,
@@ -435,17 +669,29 @@ where
     }
 
     out.flush().map_err(|e| e.to_string())?;
-    let actual_sha = hex::encode(hasher.finalize());
-    let sha256_verified = expected_sha256.map(|exp| actual_sha.eq_ignore_ascii_case(exp.trim()));
+    let actual_sha256 = hex::encode(sha256_hasher.finalize());
+    let actual_sha1 = hex::encode(sha1_hasher.finalize());
+    let sha256_verified = expected_sha256.map(|exp| actual_sha256.eq_ignore_ascii_case(exp.trim()));
+    let sha1_verified = expected_sha1.map(|exp| actual_sha1.eq_ignore_ascii_case(exp.trim()));
 
     if sha256_verified == Some(false) {
         on_log(format!(
             "OSTRZEŻENIE: niezgodna suma SHA-256! Oczekiwano {}, otrzymano {}",
             expected_sha256.unwrap_or(""),
-            actual_sha
+            actual_sha256
         ));
     } else if sha256_verified == Some(true) {
-        on_log(format!("SHA-256 zweryfikowany poprawnie: {}", &actual_sha[..16]));
+        on_log(format!("SHA-256 zweryfikowany poprawnie: {}", &actual_sha256[..16]));
+    }
+
+    if sha1_verified == Some(false) {
+        on_log(format!(
+            "OSTRZEŻENIE: niezgodna suma SHA-1! Oczekiwano {}, otrzymano {}",
+            expected_sha1.unwrap_or(""),
+            actual_sha1
+        ));
+    } else if sha1_verified == Some(true) {
+        on_log(format!("SHA-1 zweryfikowany poprawnie: {}", &actual_sha1[..16]));
     }
 
     on_log(format!(
@@ -455,14 +701,293 @@ where
     ));
     Ok(DownloadResult {
         bytes_written: done,
-        sha256: actual_sha,
+        sha256: actual_sha256,
         sha256_verified,
+        sha1: actual_sha1,
+        sha1_verified,
     })
+}
+
+/// Return image count from a WIM/ESD file using built-in Windows `dism.exe` (requires UAC).
+pub fn wim_image_count_via_dism(path: &Path) -> Result<u32, String> {
+    let out = Command::new("dism.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/English", "/Get-WimInfo"])
+        .arg(format!("/WimFile:{}", path.display()))
+        .output()
+        .map_err(|e| format!("dism.exe /Get-WimInfo failed: {}", e))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        return Err(format!(
+            "DISM nie mógł odczytać pliku ESD/WIM (kod {:?}): {}",
+            out.status.code(),
+            stdout.lines().take(4).collect::<Vec<_>>().join(" ")
+        ));
+    }
+    let count = stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with("Index :"))
+        .count() as u32;
+    if count == 0 {
+        return Err("Brak indeksów obrazów w pliku ESD/WIM.".to_string());
+    }
+    Ok(count)
+}
+
+/// Extract a Microsoft MCT `.esd` (Index 1 = Setup media, 2 = WinPE, 3 = WinSetup, 4..N = OS editions)
+/// directly into `target_dir` using `dism.exe` (requires Administrator).
+pub fn extract_mct_esd_to_dir<F, L>(
+    esd_path: &Path,
+    target_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    mut on_progress: F,
+    mut on_log: L,
+) -> Result<(), String>
+where
+    F: FnMut(FlashProgress),
+    L: FnMut(String),
+{
+    let count = wim_image_count_via_dism(esd_path)?;
+    if count < 4 {
+        return Err(format!(
+            "Ten plik ESD zawiera tylko {} indeks(ów) — oczekiwano pełnego obrazu Microsoft MCT (≥4).",
+            count
+        ));
+    }
+    let os_count = count - 3;
+    let total_steps = 2 + os_count;
+    let mut step = 0u32;
+    let mut emit = |phase: &str, s_idx: u32| {
+        let pct = ((s_idx as f64 / total_steps.max(1) as f64) * 100.0).min(100.0) as u32;
+        on_progress(FlashProgress {
+            phase: phase.to_string(),
+            bytes_done: s_idx as u64,
+            bytes_total: Some(total_steps as u64),
+            speed_mb_s: 0.0,
+            eta_seconds: None,
+            percent: Some(pct),
+        });
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operacja przerwana przez użytkownika.".to_string());
+    }
+    std::fs::create_dir_all(target_dir).map_err(|e| format!("mkdir {}: {}", target_dir.display(), e))?;
+    on_log(format!("DISM: rozpakowywanie plików instalatora (Indeks 1/{})…", count));
+    emit("Rozpakowywanie ESD (pliki setup)", step);
+    let out1 = Command::new("dism.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/English", "/Apply-Image"])
+        .arg(format!("/ImageFile:{}", esd_path.display()))
+        .arg("/Index:1")
+        .arg(format!("/ApplyDir:{}", target_dir.display()))
+        .output()
+        .map_err(|e| format!("dism /Apply-Image failed: {}", e))?;
+    if !out1.status.success() {
+        return Err(format!("DISM Apply-Image (Indeks 1) błąd: {}", String::from_utf8_lossy(&out1.stdout)));
+    }
+    step += 1;
+
+    let sources = target_dir.join("sources");
+    std::fs::create_dir_all(&sources).map_err(|e| format!("mkdir sources: {}", e))?;
+    let boot_wim = sources.join("boot.wim");
+    let _ = std::fs::remove_file(&boot_wim);
+
+    for (idx, bootable) in [(2u32, false), (3u32, true)] {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Operacja przerwana przez użytkownika.".to_string());
+        }
+        on_log(format!("DISM: eksport boot.wim (Indeks {})…", idx));
+        emit("Budowanie sources\\boot.wim", step);
+        let mut cmd = Command::new("dism.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["/English", "/Export-Image"])
+            .arg(format!("/SourceImageFile:{}", esd_path.display()))
+            .arg(format!("/SourceIndex:{}", idx))
+            .arg(format!("/DestinationImageFile:{}", boot_wim.display()))
+            .arg("/Compress:max");
+        if bootable {
+            cmd.arg("/Bootable");
+        }
+        let out = cmd.output().map_err(|e| format!("dism export boot.wim: {}", e))?;
+        if !out.status.success() {
+            return Err(format!("DISM boot.wim (Indeks {}) błąd: {}", idx, String::from_utf8_lossy(&out.stdout)));
+        }
+    }
+    step += 1;
+
+    let install_esd = sources.join("install.esd");
+    let _ = std::fs::remove_file(&install_esd);
+    for idx in 4..=count {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Operacja przerwana przez użytkownika.".to_string());
+        }
+        on_log(format!("DISM: eksport edycji Windows (Indeks {}/{})…", idx, count));
+        emit(&format!("Eksport edycji {}/{}", idx - 3, os_count), step);
+        let out = Command::new("dism.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/English", "/Export-Image"])
+            .arg(format!("/SourceImageFile:{}", esd_path.display()))
+            .arg(format!("/SourceIndex:{}", idx))
+            .arg(format!("/DestinationImageFile:{}", install_esd.display()))
+            .arg("/Compress:recovery")
+            .output()
+            .map_err(|e| format!("dism export install.esd: {}", e))?;
+        if !out.status.success() {
+            return Err(format!("DISM install.esd (Indeks {}) błąd: {}", idx, String::from_utf8_lossy(&out.stdout)));
+        }
+        step += 1;
+    }
+
+    Ok(())
+}
+
+struct StagingDirGuard(std::path::PathBuf);
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Convert a Microsoft MCT `.esd` into a dual-boot (BIOS + UEFI) UDF+ISO9660 `.iso`
+/// using built-in Windows `dism.exe` + `IMAPI2FS.MsftFileSystemImage` (requires UAC).
+pub fn convert_mct_esd_to_bootable_iso<F, L>(
+    esd_path: &Path,
+    iso_out_path: &Path,
+    cancel: &Arc<AtomicBool>,
+    mut on_progress: F,
+    mut on_log: L,
+) -> Result<u64, String>
+where
+    F: FnMut(FlashProgress),
+    L: FnMut(String),
+{
+    let parent = iso_out_path.parent().unwrap_or_else(|| Path::new("."));
+    let staging = parent.join(format!(".omniflash_esd_stage_{}", std::process::id()));
+    let _guard = StagingDirGuard(staging.clone());
+    let _ = std::fs::remove_dir_all(&staging);
+
+    extract_mct_esd_to_dir(esd_path, &staging, cancel, &mut on_progress, &mut on_log)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Operacja przerwana przez użytkownika.".to_string());
+    }
+
+    on_progress(FlashProgress {
+        phase: "Tworzenie bootowalnego ISO (BIOS + UEFI)…".to_string(),
+        bytes_done: 0,
+        bytes_total: None,
+        speed_mb_s: 0.0,
+        eta_seconds: None,
+        percent: Some(92),
+    });
+    on_log(format!("IMAPI2: budowanie {} …", iso_out_path.display()));
+
+    let st_esc = staging.to_string_lossy().replace('\'', "''");
+    let out_esc = iso_out_path.to_string_lossy().replace('\'', "''");
+    let ps_script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+public static class OmniIsoSaver {{
+    public static void SaveIStream(object comStream, string outPath) {{
+        IStream s = (IStream)comStream;
+        byte[] buf = new byte[1024 * 1024];
+        IntPtr pcb = Marshal.AllocHGlobal(4);
+        try {{
+            using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write)) {{
+                while (true) {{
+                    s.Read(buf, buf.Length, pcb);
+                    int n = Marshal.ReadInt32(pcb);
+                    if (n <= 0) break;
+                    fs.Write(buf, 0, n);
+                }}
+            }}
+        }} finally {{
+            Marshal.FreeHGlobal(pcb);
+        }}
+    }}
+}}
+"@
+$fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+$fsi.FileSystemsToCreate = 5
+$fsi.UDFRevision = 0x102
+$fsi.FreeMediaBlocks = 0
+$fsi.VolumeName = 'OMNIFLASH_WIN'
+$arr = New-Object System.Collections.ArrayList
+$biosPath = Join-Path '{st_esc}' 'boot\etfsboot.com'
+if (Test-Path $biosPath) {{
+    $bBios = New-Object -ComObject IMAPI2FS.BootOptions
+    $bBios.Manufacturer = 'Microsoft'
+    $bBios.PlatformId = 0
+    $bBios.Emulation = 0
+    $sBios = New-Object -ComObject ADODB.Stream
+    $sBios.Type = 1; $sBios.Open(); $sBios.LoadFromFile($biosPath)
+    $bBios.AssignBootImage($sBios)
+    [void]$arr.Add($bBios)
+}}
+$uefiPath = Join-Path '{st_esc}' 'efi\microsoft\boot\efisys.bin'
+if (Test-Path $uefiPath) {{
+    $bUefi = New-Object -ComObject IMAPI2FS.BootOptions
+    $bUefi.Manufacturer = 'Microsoft'
+    $bUefi.PlatformId = 4
+    $bUefi.Emulation = 0
+    $sUefi = New-Object -ComObject ADODB.Stream
+    $sUefi.Type = 1; $sUefi.Open(); $sUefi.LoadFromFile($uefiPath)
+    $bUefi.AssignBootImage($sUefi)
+    [void]$arr.Add($bUefi)
+}}
+if ($arr.Count -gt 0) {{ $fsi.BootImageOptionsArray = $arr.ToArray() }}
+$fsi.Root.AddTree('{st_esc}', $false)
+$res = $fsi.CreateResultImage()
+[OmniIsoSaver]::SaveIStream($res.ImageStream, '{out_esc}')"#,
+    );
+
+    let out = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
+        .output()
+        .map_err(|e| format!("IMAPI2 PowerShell failed: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Tworzenie ISO przez IMAPI2 nie powiodło się: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let size = std::fs::metadata(iso_out_path)
+        .map_err(|e| format!("Nie znaleziono wygenerowanego ISO: {}", e))?
+        .len();
+    on_log(format!(
+        "Utworzono bootowalny ISO: {} ({:.2} GiB)",
+        iso_out_path.display(),
+        size as f64 / (1024.0 * 1024.0 * 1024.0)
+    ));
+    Ok(size)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_mct_xml_matches_language_and_arch() {
+        let sample = r#"<MCT><Catalogs><Catalog><PublishedMedia><Files>
+<File id="1"><FileName>26100.4349_CLIENTBUSINESS_VOL_x64FRE_pl-pl.esd</FileName><LanguageCode>pl-pl</LanguageCode><Architecture>x64</Architecture><FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/aaa/biz.esd</FilePath><Sha1>1111111111111111111111111111111111111111</Sha1></File>
+<File id="2"><FileName>26100.4349_CLIENTCONSUMER_RET_x64FRE_pl-pl.esd</FileName><LanguageCode>pl-pl</LanguageCode><Architecture>x64</Architecture><FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/bbb/pl_x64.esd</FilePath><Sha1>49247D4050890A76779A4609F1A8DC8AD9F1387C</Sha1></File>
+<File id="3"><FileName>26100.4349_CLIENTCONSUMER_RET_A64FRE_en-us.esd</FileName><LanguageCode>en-us</LanguageCode><Architecture>ARM64</Architecture><FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/ccc/en_arm.esd</FilePath><Sha1>ea3b8998b3d5960a36a86a4de31069ee558a1b7c</Sha1></File>
+</Files></PublishedMedia></Catalog></Catalogs></MCT>"#;
+
+        let pl = parse_mct_products_xml(sample, "pl-pl", "x64").expect("pl x64 match");
+        assert!(pl.suggested_filename.contains("CLIENTCONSUMER_RET_x64FRE_pl-pl.esd"));
+        assert_eq!(pl.expected_sha1.as_deref(), Some("49247d4050890a76779a4609f1a8dc8ad9f1387c"));
+        assert!(pl.is_esd);
+
+        let en = parse_mct_products_xml(sample, "en-us", "arm64").expect("en arm64 match");
+        assert!(en.url.ends_with("en_arm.esd"));
+    }
 
     #[test]
     fn suggest_filename_handles_sourceforge_download() {
