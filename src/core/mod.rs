@@ -1,4 +1,5 @@
 pub mod disks;
+pub mod diskmark;
 pub mod downloader;
 pub mod etcher;
 pub mod ext_format;
@@ -6,6 +7,7 @@ pub mod fat32_format;
 pub mod iso_inspect;
 pub mod raw_io;
 pub mod rufus;
+pub mod smart;
 pub mod stream_source;
 pub mod tools;
 pub mod unattend;

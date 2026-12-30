@@ -2,11 +2,11 @@
 
 Program przenośny dla Windows 10/11 (x64) łączący **balenaEtcher**, **Ventoy (`v1.1.19`)** i **Rufus** w jednym pliku wykonywalnym (`omniflash.exe`, ~19.8 MiB, bez instalacji, bez `.NET`, bez Electrona/WebView2).
 
-[![Release](https://img.shields.io/badge/Release-v1.2.0-059669?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.3.0-059669?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0284C7?style=flat-square)](https://github.com/iokime/omniflash/releases/latest)
 [![License](https://img.shields.io/badge/License-GPL--3.0-4F46E5?style=flat-square)](LICENSE)
 
-**[Pobierz omniflash.exe v1.2.0](https://github.com/iokime/omniflash/releases/latest/download/omniflash.exe)** · **[Wydania](https://github.com/iokime/omniflash/releases/latest)** · **[Funkcje](#funkcje)** · **[Zrzuty ekranu](#zrzuty-ekranu)** · **[CLI](#cli)**
+**[Pobierz omniflash.exe v1.3.0](https://github.com/iokime/omniflash/releases/latest/download/omniflash.exe)** · **[Wydania](https://github.com/iokime/omniflash/releases/latest)** · **[Funkcje](#funkcje)** · **[Zrzuty ekranu](#zrzuty-ekranu)** · **[CLI](#cli)**
 
 ---
 
@@ -35,9 +35,10 @@ Interfejs jest podzielony na 6 zakładek prowadzących krok po kroku (`PL | EN` 
    - Wbudowany `Fido.ps1` (oficjalne linki Windows 11/10 oraz UEFI Shell 2.2).
    - Katalog oficjalnych obrazów Linux/Rescue/Boot z dynamicznym rozwiązywaniem najnowszych wersji i sum SHA-256 z `SHA256SUMS` (Ubuntu 24.04 LTS Desktop/Server, Debian Live GNOME/Cinnamon, Linux Mint, Arch Linux, SystemRescue, GParted Live, Clonezilla Live, UEFI Shell).
    - Pobieranie lokalnie lub prosto na USB Ventoy z automatycznym ładowaniem do zakładek 1, 3 i 6 oraz ochroną przed stronami HTML zamiast pliku ISO.
-6. **Diagnostyka**
-   - Kalkulator sum `MD5`, `SHA-1`, `SHA-256`, `SHA-512` w jednym przebiegu z porównywaniem oczekiwanego hasha na żywo.
-   - Bezpieczny skan odczytu, test błędów i wykrywanie podrobionej pojemności USB (*address wrap*), przywracanie pełnej pojemności USB 1 kliknięciem.
+6. **Diagnostyka** (3 podwidoki w jednej zakładce)
+   - **S.M.A.R.T. i Info o Dysku** (klasa CrystalDiskInfo): odczyt NVMe Identify + Log `02h`, ATA SMART (`SMART_RCV_DRIVE_DATA` / `PredictFailure`), temperatura, zdrowie `%`, TBW, suma odczytów, czas pracy, włączenia, błędy nośnika, czujniki i tabela wszystkich atrybutów.
+   - **Benchmark Prędkości (I/O)** (klasa CrystalDiskMark 8): prawdziwe asynchroniczne Overlapped Direct I/O (`FILE_FLAG_NO_BUFFERING` + Windows IOCP), profile `Default`, `NVMe Peak`, `Real World` oraz `Custom (Blok/Q/T)`, rozmiar pliku `64 MiB–8 GiB`, cykle `1–9`, czas `1–10 s`, dane `Losowe / Zero`, tryb `R+W / Mix 70/30 / Read / Write`, wyniki `MB/s`, `MiB/s`, `IOPS`, `Avg µs`, `P99 µs`, wykres słupkowy na żywo i temperatura dysku przed/po teście.
+   - **Sumy Hash i Test Nośnika**: kalkulator `MD5`, `SHA-1`, `SHA-256`, `SHA-512` z porównywaniem na żywo, skan odczytu, test błędów/podróbek USB i przywracanie pełnej pojemności.
 
 **Bezpieczeństwo:** program blokuje zapis na dyski systemowe (`%SystemDrive%`, `%SystemRoot%`, `C:` oraz dysk z którego go uruchomiono). Wszystkie operacje destrukcyjne wymagają potwierdzenia z nazwą i pojemnością nośnika.
 
@@ -53,7 +54,9 @@ Interfejs jest podzielony na 6 zakładek prowadzących krok po kroku (`PL | EN` 
 | `3. OS Installer (EN)` | ![OS Installer EN](docs/screenshots/tab2_rufus_en.png) |
 | `4. Windows 11/10` | ![Windows 11/10](docs/screenshots/tab3_win11_bypass_pl.png) |
 | `5. Pobierz ISO` | ![Pobierz ISO](docs/screenshots/tab4_downloader_pl.png) |
-| `6. Diagnostyka` | ![Diagnostyka](docs/screenshots/tab5_tools_pl.png) |
+| `6. Diagnostyka — S.M.A.R.T.` | ![Diagnostyka SMART](docs/screenshots/tab5_smart_pl.png) |
+| `6. Diagnostyka — Benchmark` | ![Diagnostyka Benchmark](docs/screenshots/tab5_diskmark_pl.png) |
+| `6. Diagnostyka — Hash i USB` | ![Diagnostyka Hash](docs/screenshots/tab5_tools_pl.png) |
 
 ---
 
@@ -63,7 +66,9 @@ Interfejs jest podzielony na 6 zakładek prowadzących krok po kroku (`PL | EN` 
 .\omniflash.exe --no-elevate                  # start bez UAC (tryb odczytu)
 .\omniflash.exe --lang en                     # start po angielsku
 .\omniflash.exe --self-test                   # weryfikacja wbudowanych bootloaderów
-.\omniflash.exe --test-ui                     # testy E2E interfejsu (7/7)
+.\omniflash.exe --test-ui                     # testy E2E interfejsu (9/9)
+.\omniflash.exe --disk-info [nr_dysku]        # raport S.M.A.R.T. / NVMe dysków
+.\omniflash.exe --benchmark E:\ --size-mb 256 # benchmark Direct I/O + IOCP
 .\omniflash.exe --inspect-iso Windows11.iso   # analiza obrazu ISO/WIM
 .\omniflash.exe --hash obraz.iso              # MD5, SHA-1, SHA-256, SHA-512
 .\omniflash.exe --generate-unattend out.xml   # generowanie autounattend.xml

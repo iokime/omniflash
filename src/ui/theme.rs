@@ -543,3 +543,215 @@ pub fn draw_nav_tab(
         DT_CENTER,
     );
 }
+
+pub fn draw_diag_subtab(
+    hdc: HDC,
+    dpi: u32,
+    rc: &RECT,
+    text: &str,
+    font_active: HFONT,
+    font_inactive: HFONT,
+    accent: COLORREF,
+    active: bool,
+    pressed: bool,
+) {
+    let rad = scale_px(dpi, 6);
+    let (bg, brd, fg) = if active {
+        (accent, accent, CLR_WHITE)
+    } else if pressed {
+        (rgb(203, 213, 225), CLR_BORDER, CLR_TEXT)
+    } else {
+        (CLR_CARD_BG, CLR_BORDER, CLR_TEXT_MUTED)
+    };
+    draw_rounded_box(hdc, rc, rad, bg, brd, 1);
+    draw_text_in(
+        hdc,
+        rc,
+        text,
+        if active { font_active } else { font_inactive },
+        fg,
+        DT_CENTER,
+    );
+}
+
+pub fn draw_smart_summary_strip(
+    hdc: HDC,
+    dpi: u32,
+    report: Option<&crate::core::smart::DiskSmartReport>,
+    is_pl: bool,
+    font_badge: HFONT,
+    font_title: HFONT,
+    font_sub: HFONT,
+    font_bold: HFONT,
+) {
+    use crate::core::smart::{format_decimal_tb, SmartHealth};
+    let s = |v: i32| scale_px(dpi, v);
+
+    let (h_bg, h_brd, h_txt, h_val) = match report.map(|r| r.health) {
+        Some(SmartHealth::Good(_)) => (rgb(236, 253, 245), CLR_SUCCESS, rgb(6, 95, 70), report.unwrap().health.label(is_pl)),
+        Some(SmartHealth::Caution) => (rgb(255, 251, 235), CLR_WARNING, rgb(146, 64, 14), report.unwrap().health.label(is_pl)),
+        Some(SmartHealth::Bad) => (rgb(254, 242, 242), CLR_ERROR, rgb(153, 27, 27), report.unwrap().health.label(is_pl)),
+        _ => (rgb(241, 245, 249), CLR_BORDER, CLR_TEXT_MUTED, if is_pl { "BRAK SMART".to_string() } else { "NO SMART".to_string() }),
+    };
+
+    // Health tile
+    let h_rc = RECT { left: s(28), top: s(257), right: s(180), bottom: s(323) };
+    draw_rounded_box(hdc, &h_rc, s(6), h_bg, h_brd, 1);
+    let hl_rc = RECT { left: s(34), top: s(262), right: s(174), bottom: s(280) };
+    draw_text_in(hdc, &hl_rc, if is_pl { "STAN ZDROWIA" } else { "HEALTH STATUS" }, font_badge, h_txt, DT_CENTER);
+    let hv_rc = RECT { left: s(32), top: s(280), right: s(176), bottom: s(308) };
+    draw_text_in(hdc, &hv_rc, &h_val, font_title, h_txt, DT_CENTER);
+    if let Some(r) = report {
+        let sub = r.smart_source.as_str();
+        let hs_rc = RECT { left: s(32), top: s(304), right: s(176), bottom: s(320) };
+        draw_text_in(hdc, &hs_rc, sub, font_sub, h_txt, DT_CENTER);
+    }
+
+    // Temperature tile
+    let temp = report.and_then(|r| r.temp_c);
+    let (t_bg, t_brd, t_txt) = match temp {
+        Some(t) if t >= 70 => (rgb(254, 242, 242), CLR_ERROR, rgb(153, 27, 27)),
+        Some(t) if t >= 55 => (rgb(255, 251, 235), CLR_WARNING, rgb(146, 64, 14)),
+        Some(_) => (rgb(240, 249, 255), rgb(2, 132, 199), rgb(7, 89, 133)),
+        None => (rgb(241, 245, 249), CLR_BORDER, CLR_TEXT_MUTED),
+    };
+    let t_rc = RECT { left: s(188), top: s(257), right: s(310), bottom: s(323) };
+    draw_rounded_box(hdc, &t_rc, s(6), t_bg, t_brd, 1);
+    let tl_rc = RECT { left: s(192), top: s(262), right: s(306), bottom: s(280) };
+    draw_text_in(hdc, &tl_rc, if is_pl { "TEMPERATURA" } else { "TEMPERATURE" }, font_badge, t_txt, DT_CENTER);
+    let tv_rc = RECT { left: s(192), top: s(280), right: s(306), bottom: s(308) };
+    let t_str = temp.map(|t| format!("{} °C", t)).unwrap_or_else(|| "—".to_string());
+    draw_text_in(hdc, &tv_rc, &t_str, font_title, t_txt, DT_CENTER);
+    let t_sub = match report.and_then(|r| r.temp_warn_c) {
+        Some(w) => format!("{}: {} °C", if is_pl { "Próg" } else { "Warn" }, w),
+        None => "—".to_string(),
+    };
+    let ts_rc = RECT { left: s(192), top: s(304), right: s(306), bottom: s(320) };
+    draw_text_in(hdc, &ts_rc, &t_sub, font_sub, t_txt, DT_CENTER);
+
+    // Specs & counters box
+    let box_rc = RECT { left: s(318), top: s(257), right: s(992), bottom: s(323) };
+    draw_rounded_box(hdc, &box_rc, s(6), CLR_CARD_HDR, CLR_BORDER, 1);
+
+    let (c1, c2, c3, c4, c5, c6) = if let Some(r) = report {
+        let fw_std = format!(
+            "{}  ·  {}",
+            if r.firmware.is_empty() { "—" } else { &r.firmware },
+            if r.interface_standard.is_empty() { &r.bus_type } else { &r.interface_standard }
+        );
+        let feat = if r.features.is_empty() {
+            "—".to_string()
+        } else {
+            r.features
+                .iter()
+                .map(|f| if f == "NCQ/Queueing" { "NCQ" } else { f.as_str() })
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let sec_feat = format!("{}/{}B · {}", r.logical_sector, r.physical_sector, feat);
+        let reads = r.total_read_bytes.map(format_decimal_tb).unwrap_or_else(|| "—".into());
+        let writes = r.total_write_bytes.map(format_decimal_tb).unwrap_or_else(|| "—".into());
+        let poh = r.power_on_hours.map(|h| format!("{} h", h)).unwrap_or_else(|| "—".into());
+        let pc_err = format!(
+            "{}  /  {}",
+            r.power_cycles.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+            r.media_errors.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+        );
+        (fw_std, sec_feat, reads, poh, pc_err, writes)
+    } else {
+        ("—".into(), "—".into(), "—".into(), "—".into(), "—".into(), "—".into())
+    };
+
+    let cell = |x: i32, y: i32, w: i32, lbl: &str, val: &str| {
+        let lr = RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 13) };
+        let vr = RECT { left: s(x), top: s(y + 12), right: s(x + w), bottom: s(y + 28) };
+        draw_text_in(hdc, &lr, lbl, font_sub, CLR_TEXT_MUTED, DT_LEFT);
+        draw_text_in(hdc, &vr, val, font_bold, CLR_TEXT, DT_LEFT | 0x8000 /* DT_END_ELLIPSIS */);
+    };
+
+    // Row 1
+    cell(330, 261, 192, if is_pl { "Firmware · Standard" } else { "Firmware · Standard" }, &c1);
+    cell(530, 261, 276, if is_pl { "Sektory · Funkcje" } else { "Sectors · Features" }, &c2);
+    cell(816, 261, 166, if is_pl { "Suma odczytów" } else { "Host Reads" }, &c3);
+    // Row 2
+    cell(330, 291, 192, if is_pl { "Czas pracy (POH)" } else { "Power-On Hours" }, &c4);
+    cell(530, 291, 276, if is_pl { "Włączenia / Błędy nośnika" } else { "Power Cycles / Media Err" }, &c5);
+    cell(816, 291, 166, if is_pl { "Suma zapisów (TBW)" } else { "Host Writes (TBW)" }, &c6);
+}
+
+pub fn draw_diskmark_bars(
+    hdc: HDC,
+    dpi: u32,
+    report: Option<&crate::core::diskmark::DiskMarkReport>,
+    is_pl: bool,
+    font_badge: HFONT,
+    font_sub: HFONT,
+    font_bold: HFONT,
+) {
+    let s = |v: i32| scale_px(dpi, v);
+    let box_rc = RECT { left: s(28), top: s(289), right: s(992), bottom: s(387) };
+    draw_rounded_box(hdc, &box_rc, s(6), CLR_CARD_HDR, CLR_BORDER, 1);
+
+    // Header labels
+    let clr_read = rgb(13, 148, 136);   // Teal-600
+    let clr_write = rgb(217, 119, 6);   // Amber-600
+    draw_text_in(hdc, &RECT { left: s(38), top: s(292), right: s(156), bottom: s(307) }, if is_pl { "TEST" } else { "TEST" }, font_badge, CLR_TEXT_MUTED, DT_LEFT);
+    draw_text_in(hdc, &RECT { left: s(160), top: s(292), right: s(560), bottom: s(307) }, if is_pl { "ODCZYT (READ MB/s)" } else { "READ (MB/s)" }, font_badge, clr_read, DT_LEFT);
+    draw_text_in(hdc, &RECT { left: s(576), top: s(292), right: s(980), bottom: s(307) }, if is_pl { "ZAPIS (WRITE MB/s)" } else { "WRITE (MB/s)" }, font_badge, clr_write, DT_LEFT);
+
+    let Some(rep) = report else {
+        draw_text_in(
+            hdc,
+            &RECT { left: s(38), top: s(316), right: s(980), bottom: s(376) },
+            if is_pl {
+                "Wybierz wolumin i parametry powyżej, następnie kliknij „▶ Start Benchmark”."
+            } else {
+                "Choose a volume and parameters above, then click '▶ Start Benchmark'."
+            },
+            font_sub,
+            CLR_TEXT_MUTED,
+            DT_CENTER,
+        );
+        return;
+    };
+
+    // Scale SEQ rows against max SEQ and RND rows against max RND so 4K bars stay legible!
+    let mut max_seq = 100.0f64;
+    let mut max_rnd = 20.0f64;
+    for r in &rep.rows {
+        let m = r.read.map(|x| x.mb_s).unwrap_or(0.0).max(r.write.map(|x| x.mb_s).unwrap_or(0.0));
+        if r.label.starts_with("SEQ") {
+            if m > max_seq { max_seq = m; }
+        } else if m > max_rnd {
+            max_rnd = m;
+        }
+    }
+
+    let draw_bar = |x: i32, y: i32, w: i32, val: Option<crate::core::diskmark::IoMetric>, max_v: f64, color: COLORREF| {
+        let trk = RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 15) };
+        draw_rounded_box(hdc, &trk, s(4), rgb(226, 232, 240), rgb(203, 213, 225), 1);
+        if let Some(m) = val {
+            let frac = (m.mb_s / max_v.max(1.0)).clamp(0.03, 1.0);
+            let fw = ((trk.right - trk.left - 2) as f64 * frac) as i32;
+            let frc = RECT { left: trk.left + 1, top: trk.top + 1, right: (trk.left + 1 + fw).min(trk.right - 1), bottom: trk.bottom - 1 };
+            draw_rounded_box(hdc, &frc, s(4), color, color, 1);
+            let lbl = format!("{:.1} MB/s  ({:.0} IOPS)", m.mb_s, m.iops);
+            if frac >= 0.45 {
+                draw_text_in(hdc, &RECT { left: trk.left + s(6), top: trk.top, right: trk.right - s(6), bottom: trk.bottom }, &lbl, font_badge, CLR_WHITE, DT_LEFT);
+            } else {
+                draw_text_in(hdc, &RECT { left: (frc.right + s(6)).min(trk.right - s(8)), top: trk.top, right: trk.right - s(4), bottom: trk.bottom }, &lbl, font_badge, CLR_TEXT, DT_LEFT | 0x8000 /* DT_END_ELLIPSIS */);
+            }
+        } else {
+            draw_text_in(hdc, &trk, "—", font_sub, CLR_TEXT_MUTED, DT_CENTER);
+        }
+    };
+
+    for (i, row) in rep.rows.iter().take(4).enumerate() {
+        let y = 309 + (i as i32) * 19;
+        let max_v = if row.label.starts_with("SEQ") { max_seq } else { max_rnd };
+        draw_text_in(hdc, &RECT { left: s(38), top: s(y), right: s(156), bottom: s(y + 15) }, &row.label, font_bold, CLR_TEXT, DT_LEFT);
+        draw_bar(160, y, 404, row.read, max_v, clr_read);
+        draw_bar(576, y, 404, row.write, max_v, clr_write);
+    }
+}

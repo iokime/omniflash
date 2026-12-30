@@ -21,8 +21,10 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
+use crate::core::diskmark::{run_diskmark, BenchDirection, BenchProfile, DataFill, DiskMarkConfig};
 use crate::core::disks::to_wide;
 use crate::core::iso_inspect::inspect_iso_file;
+use crate::core::smart::{query_all_disks_smart, query_disk_smart};
 use crate::core::tools::compute_file_hashes;
 use crate::core::unattend::{generate_autounattend_xml, UnattendOptions};
 use crate::i18n::Lang;
@@ -96,6 +98,8 @@ fn main() {
                 | "--screenshot-all"
                 | "--screenshot-active"
                 | "--test-ui"
+                | "--disk-info"
+                | "--benchmark"
         )
     });
 
@@ -121,6 +125,8 @@ fn main() {
                omniflash.exe --generate-unattend <p> Write default Win11 bypass autounattend.xml\n\
                omniflash.exe --screenshot-all <dir>  Capture live PNG screenshots of all 6 tabs\n\
                omniflash.exe --screenshot-active <p> Capture active operations dock preview PNG\n\
+               omniflash.exe --disk-info [disk#]     Print S.M.A.R.T. / NVMe diagnostics report\n\
+               omniflash.exe --benchmark <dir|vol>   Run Direct I/O + IOCP speed benchmark\n\
                omniflash.exe --test-ui               Run automated E2E GUI verification",
             APP_VERSION
         );
@@ -183,6 +189,69 @@ fn main() {
         }
     }
 
+    if let Some(i) = args.iter().position(|a| a == "--disk-info") {
+        let filter_num = args.get(i + 1).and_then(|s| s.parse::<u32>().ok());
+        let reports = if let Some(dn) = filter_num {
+            let disks = core::disks::enumerate_disks(true, true);
+            disks
+                .into_iter()
+                .filter(|d| d.disk_number == dn)
+                .map(|d| query_disk_smart(&d, true))
+                .collect::<Vec<_>>()
+        } else {
+            query_all_disks_smart(true)
+        };
+        if reports.is_empty() {
+            eprintln!("No matching physical disks found.");
+            std::process::exit(1);
+        }
+        for r in reports {
+            println!("{}\n", r.format_full_report(true));
+        }
+        return;
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--benchmark") {
+        let Some(target) = args.get(i + 1) else {
+            eprintln!("Usage: omniflash.exe --benchmark <volume_or_dir> [--size-mb N] [--passes N] [--time S] [--profile default|nvme|real]");
+            std::process::exit(1);
+        };
+        let get_arg = |flag: &str| -> Option<String> {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|p| args.get(p + 1).cloned())
+        };
+        let size_mb: u64 = get_arg("--size-mb").and_then(|v| v.parse().ok()).unwrap_or(256);
+        let passes: u32 = get_arg("--passes").and_then(|v| v.parse().ok()).unwrap_or(2);
+        let time_s: u32 = get_arg("--time").and_then(|v| v.parse().ok()).unwrap_or(3);
+        let profile = match get_arg("--profile").as_deref() {
+            Some("nvme") => BenchProfile::Nvme,
+            Some("real") => BenchProfile::RealWorld,
+            _ => BenchProfile::Default,
+        };
+        let cfg = DiskMarkConfig {
+            target_root: PathBuf::from(target),
+            disk_number: None,
+            profile,
+            test_size_bytes: size_mb * 1024 * 1024,
+            passes,
+            measure_secs: time_s,
+            fill: DataFill::Random,
+            direction: BenchDirection::ReadWrite,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        match run_diskmark(&cfg, &cancel, |_| {}, |_| {}, |l| println!("{}", l)) {
+            Ok(rep) => {
+                println!("\n{}", rep.format_table_text(true));
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("Benchmark failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     if let Some(i) = args.iter().position(|a| a == "--generate-unattend") {
         if let Some(p) = args.get(i + 1) {
             match generate_autounattend_xml(&UnattendOptions::default()) {
@@ -205,7 +274,7 @@ fn main() {
     if args.iter().any(|a| a == "--test-ui") {
         match ui::run_automated_ui_tests(elevated) {
             Ok(()) => {
-                println!("ALL E2E GUI TESTS PASSED (7/7)");
+                println!("ALL E2E GUI TESTS PASSED (9/9)");
                 std::process::exit(0);
             }
             Err(e) => {

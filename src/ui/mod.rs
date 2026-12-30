@@ -54,6 +54,10 @@ extern "system" {
 }
 
 use crate::core::disks::{eject_disk, enumerate_disks, format_bytes, from_wide_nul, to_wide, DiskInfo};
+use crate::core::diskmark::{
+    enumerate_benchmark_volumes, run_diskmark, BenchDirection, BenchProfile, BenchVolume,
+    DataFill, DiskMarkConfig, DiskMarkReport,
+};
 use crate::core::downloader::{
     catalog_direct_entry, curated_iso_catalog, download_url_to_file, resolve_catalog_entry,
     resolve_windows_iso_url_via_fido, suggest_filename_from_url,
@@ -61,6 +65,7 @@ use crate::core::downloader::{
 use crate::core::etcher::{backup_disk_to_file, flash_to_targets, EtcherOptions, FlashProgress};
 use crate::core::iso_inspect::inspect_iso_file;
 use crate::core::rufus::{execute_rufus_job, RufusFs, RufusMode, RufusOptions};
+use crate::core::smart::{query_disk_smart, DiskSmartReport};
 use crate::core::stream_source::ImageSource;
 use crate::core::tools::{compute_file_hashes, scan_bad_blocks, wipe_and_restore_drive, MultiHashResult};
 use crate::core::unattend::{generate_autounattend_xml, UnattendOptions};
@@ -73,11 +78,12 @@ use crate::core::ventoy::{
 use crate::i18n::{t, Lang};
 use crate::payloads::{ventoy_version, APP_VERSION};
 use theme::{
-    draw_nav_tab, draw_operations_dock, draw_owner_button, draw_progress_bar, draw_rounded_box,
-    draw_step_card, draw_text_in, fill_rect_color, lighten, rgb, scale_px, ProgressVisual,
-    CLR_BADGE_USB, CLR_BORDER, CLR_CANVAS, CLR_CARD_BG, CLR_DOCK_BG, CLR_DOCK_METRICS, CLR_ERROR,
-    CLR_HEADER_BG, CLR_HEADER_MUTED, CLR_HWBAR_BG, CLR_SUCCESS, CLR_TERM_BG, CLR_TERM_TEXT,
-    CLR_TEXT, CLR_TEXT_MUTED, CLR_WARNING, CLR_WHITE, TAB_ACCENTS,
+    draw_diag_subtab, draw_diskmark_bars, draw_nav_tab, draw_operations_dock, draw_owner_button,
+    draw_progress_bar, draw_rounded_box, draw_smart_summary_strip, draw_step_card, draw_text_in,
+    fill_rect_color, lighten, rgb, scale_px, ProgressVisual, CLR_BADGE_USB, CLR_BORDER,
+    CLR_CANVAS, CLR_CARD_BG, CLR_DOCK_BG, CLR_DOCK_METRICS, CLR_ERROR, CLR_HEADER_BG,
+    CLR_HEADER_MUTED, CLR_HWBAR_BG, CLR_SUCCESS, CLR_TERM_BG, CLR_TERM_TEXT, CLR_TEXT,
+    CLR_TEXT_MUTED, CLR_WARNING, CLR_WHITE, TAB_ACCENTS,
 };
 
 // Control style constants (typed u32 to avoid windows-sys 0.59 i32/u32 mismatches)
@@ -222,7 +228,7 @@ const ID_DL_BTN_COPY_URL: isize = 609;
 const ID_DL_BTN_OPEN_URL: isize = 610;
 const ID_DL_CHK_AUTOLOAD: isize = 611;
 
-// Tab 5: Diagnostics & Hash
+// Tab 5: Diagnostics (S.M.A.R.T. + DiskMark + Hash/Surface Tools)
 const ID_TOOL_FILE: isize = 700;
 const ID_TOOL_BROWSE: isize = 701;
 const ID_TOOL_EXPECTED: isize = 702;
@@ -234,6 +240,31 @@ const ID_TOOL_RESTORE_FS: isize = 707;
 const ID_TOOL_BTN_RESTORE: isize = 708;
 const ID_TOOL_BTN_COPY_SHA: isize = 709;
 
+const ID_DIAG_SUB_SMART: isize = 710;
+const ID_DIAG_SUB_MARK: isize = 711;
+const ID_DIAG_SUB_TOOLS: isize = 712;
+
+const ID_SMART_COMBO_DISK: isize = 720;
+const ID_SMART_BTN_REFRESH: isize = 721;
+const ID_SMART_BTN_COPY: isize = 722;
+const ID_SMART_BTN_SAVE: isize = 723;
+const ID_SMART_EDIT_TABLE: isize = 724;
+
+const ID_MARK_COMBO_VOL: isize = 730;
+const ID_MARK_COMBO_PROFILE: isize = 731;
+const ID_MARK_COMBO_SIZE: isize = 732;
+const ID_MARK_COMBO_PASSES: isize = 733;
+const ID_MARK_BTN_REFRESH_VOL: isize = 734;
+const ID_MARK_BTN_COPY: isize = 735;
+const ID_MARK_COMBO_TIME: isize = 736;
+const ID_MARK_COMBO_FILL: isize = 737;
+const ID_MARK_COMBO_DIR: isize = 738;
+const ID_MARK_COMBO_BLOCK: isize = 739;
+const ID_MARK_COMBO_Q: isize = 740;
+const ID_MARK_COMBO_T: isize = 741;
+const ID_MARK_BTN_START: isize = 742;
+const ID_MARK_EDIT_OUT: isize = 743;
+
 const TIMER_UI_POLL: usize = 1;
 
 enum WorkerMsg {
@@ -241,6 +272,8 @@ enum WorkerMsg {
     Progress(FlashProgress),
     Done(Result<String, String>),
     HashResult(MultiHashResult),
+    SmartReport(DiskSmartReport),
+    DiskMarkUpdate(DiskMarkReport),
     ResolvedUrl {
         url: String,
         filename: String,
@@ -272,6 +305,12 @@ struct AppState {
     ventoy_raw_json: serde_json::Value,
     active_tab: usize,
     tab_controls: [Vec<HWND>; 6],
+    diag_subtab: usize,
+    diag_sub_controls: [Vec<HWND>; 3],
+    smart_disks: Vec<DiskInfo>,
+    smart_report: Option<DiskSmartReport>,
+    mark_volumes: Vec<BenchVolume>,
+    mark_report: Option<DiskMarkReport>,
     worker_rx: Receiver<WorkerMsg>,
     worker_tx: Sender<WorkerMsg>,
     cancel_flag: Arc<AtomicBool>,
@@ -718,6 +757,32 @@ fn render_hash_output(state: &AppState) {
     set_text(dlg(state.hwnd, ID_TOOL_HASH_OUT), &out);
 }
 
+fn switch_diag_subtab(state: &mut AppState, sub_idx: usize) {
+    state.diag_subtab = sub_idx.min(2);
+    for (si, ctrls) in state.diag_sub_controls.iter().enumerate() {
+        let cmd = if state.active_tab == 5 && si == state.diag_subtab {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        };
+        for &c in ctrls {
+            unsafe { ShowWindow(c, cmd) };
+        }
+    }
+    if state.active_tab == 5 {
+        for i in 0..3 {
+            unsafe { InvalidateRect(dlg(state.hwnd, ID_DIAG_SUB_SMART + i), null(), 0) };
+        }
+        if state.diag_subtab == 0 && state.smart_report.is_none() {
+            load_selected_smart_report(state);
+        }
+        if state.diag_subtab == 1 && state.mark_volumes.is_empty() {
+            refresh_mark_volumes_ui(state);
+        }
+    }
+    unsafe { InvalidateRect(state.hwnd, null(), 0) };
+}
+
 fn switch_tab(state: &mut AppState, idx: usize) {
     state.active_tab = idx.min(5);
     for (ti, ctrls) in state.tab_controls.iter().enumerate() {
@@ -726,11 +791,169 @@ fn switch_tab(state: &mut AppState, idx: usize) {
             unsafe { ShowWindow(c, cmd) };
         }
     }
+    switch_diag_subtab(state, state.diag_subtab);
     // Redraw all nav tab buttons and canvas area
     for i in 0..6 {
         unsafe { InvalidateRect(dlg(state.hwnd, ID_NAV_TAB_0 + i), null(), 0) };
     }
     unsafe { InvalidateRect(state.hwnd, null(), 0) };
+}
+
+fn refresh_smart_disks_ui(state: &mut AppState) {
+    let combo = dlg(state.hwnd, ID_SMART_COMBO_DISK);
+    if combo.is_null() {
+        return;
+    }
+    let prev_disk = {
+        let idx = combo_cur_sel(combo);
+        if idx >= 0 && (idx as usize) < state.smart_disks.len() {
+            Some(state.smart_disks[idx as usize].disk_number)
+        } else {
+            None
+        }
+    };
+    state.smart_disks = enumerate_disks(true, true);
+    unsafe { SendMessageW(combo, CB_RESETCONTENT, 0, 0) };
+    let mut sel_idx = 0usize;
+    for (i, d) in state.smart_disks.iter().enumerate() {
+        combo_add(combo, &d.display_line(state.lang.is_pl()));
+        if prev_disk == Some(d.disk_number) {
+            sel_idx = i;
+        }
+    }
+    if !state.smart_disks.is_empty() {
+        unsafe { SendMessageW(combo, CB_SETCURSEL, sel_idx, 0) };
+    }
+}
+
+fn load_selected_smart_report(state: &mut AppState) {
+    let combo = dlg(state.hwnd, ID_SMART_COMBO_DISK);
+    if combo.is_null() {
+        return;
+    }
+    if state.smart_disks.is_empty() {
+        refresh_smart_disks_ui(state);
+    }
+    let idx = combo_cur_sel(combo);
+    if idx < 0 || (idx as usize) >= state.smart_disks.len() {
+        state.smart_report = None;
+        set_text(
+            dlg(state.hwnd, ID_SMART_EDIT_TABLE),
+            t(state.lang, "Nie wykryto dysków fizycznych.", "No physical disks detected."),
+        );
+        return;
+    }
+    let disk = state.smart_disks[idx as usize].clone();
+    let rep = query_disk_smart(&disk, state.lang.is_pl());
+    set_text(
+        dlg(state.hwnd, ID_SMART_EDIT_TABLE),
+        &rep.format_table_text(state.lang.is_pl()),
+    );
+    state.smart_report = Some(rep);
+    let summary_rc = RECT {
+        left: s(state.dpi, 24),
+        top: s(state.dpi, 254),
+        right: s(state.dpi, 996),
+        bottom: s(state.dpi, 328),
+    };
+    unsafe { InvalidateRect(state.hwnd, &summary_rc, 0) };
+}
+
+fn refresh_mark_volumes_ui(state: &mut AppState) {
+    let combo = dlg(state.hwnd, ID_MARK_COMBO_VOL);
+    if combo.is_null() {
+        return;
+    }
+    let prev_letter = {
+        let idx = combo_cur_sel(combo);
+        if idx >= 0 && (idx as usize) < state.mark_volumes.len() {
+            Some(state.mark_volumes[idx as usize].letter.clone())
+        } else {
+            None
+        }
+    };
+    state.mark_volumes = enumerate_benchmark_volumes();
+    unsafe { SendMessageW(combo, CB_RESETCONTENT, 0, 0) };
+    let mut sel_idx = 0usize;
+    for (i, v) in state.mark_volumes.iter().enumerate() {
+        combo_add(combo, &v.display_line());
+        if prev_letter.as_deref() == Some(v.letter.as_str()) {
+            sel_idx = i;
+        }
+    }
+    if !state.mark_volumes.is_empty() {
+        unsafe { SendMessageW(combo, CB_SETCURSEL, sel_idx, 0) };
+    }
+}
+
+fn update_mark_custom_controls(hwnd: HWND, profile_idx: isize) {
+    let is_custom = profile_idx == 3;
+    set_enabled(dlg(hwnd, ID_MARK_COMBO_BLOCK), is_custom);
+    set_enabled(dlg(hwnd, ID_MARK_COMBO_Q), is_custom);
+    set_enabled(dlg(hwnd, ID_MARK_COMBO_T), is_custom);
+}
+
+fn collect_diskmark_config(state: &AppState) -> Result<DiskMarkConfig, String> {
+    let v_idx = combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_VOL));
+    if v_idx < 0 || (v_idx as usize) >= state.mark_volumes.len() {
+        return Err(t(state.lang, "Wybierz wolumin do testu.", "Select a volume to benchmark.").to_string());
+    }
+    let vol = &state.mark_volumes[v_idx as usize];
+    let prof_idx = combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_PROFILE));
+    let profile = match prof_idx {
+        1 => BenchProfile::Nvme,
+        2 => BenchProfile::RealWorld,
+        3 => {
+            let blk = [4 * 1024usize, 16 * 1024, 64 * 1024, 128 * 1024, 512 * 1024, 1024 * 1024, 4 * 1024 * 1024]
+                .get(combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_BLOCK)).max(0) as usize)
+                .copied()
+                .unwrap_or(4096);
+            let q = [1usize, 2, 4, 8, 16, 32, 64, 128]
+                .get(combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_Q)).max(0) as usize)
+                .copied()
+                .unwrap_or(32);
+            let th = [1usize, 2, 4, 8, 16]
+                .get(combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_T)).max(0) as usize)
+                .copied()
+                .unwrap_or(1);
+            BenchProfile::Custom { block_size: blk, queue_depth: q, threads: th }
+        }
+        _ => BenchProfile::Default,
+    };
+    let sizes_mib: [u64; 7] = [64, 256, 512, 1024, 2048, 4096, 8192];
+    let size_mib = sizes_mib
+        .get(combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_SIZE)).max(0) as usize)
+        .copied()
+        .unwrap_or(1024);
+    let passes = [1u32, 2, 3, 5, 9]
+        .get(combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_PASSES)).max(0) as usize)
+        .copied()
+        .unwrap_or(3);
+    let secs = [1u32, 3, 5, 10]
+        .get(combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_TIME)).max(0) as usize)
+        .copied()
+        .unwrap_or(5);
+    let fill = if combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_FILL)) == 1 {
+        DataFill::ZeroFill
+    } else {
+        DataFill::Random
+    };
+    let direction = match combo_cur_sel(dlg(state.hwnd, ID_MARK_COMBO_DIR)) {
+        1 => BenchDirection::ReadWriteMix,
+        2 => BenchDirection::ReadOnly,
+        3 => BenchDirection::WriteOnly,
+        _ => BenchDirection::ReadWrite,
+    };
+    Ok(DiskMarkConfig {
+        target_root: PathBuf::from(&vol.letter),
+        disk_number: Some(vol.disk_number),
+        profile,
+        test_size_bytes: size_mib * 1024 * 1024,
+        passes,
+        measure_secs: secs,
+        fill,
+        direction,
+    })
 }
 
 fn confirm_destructive(state: &AppState, disk: &DiskInfo, op_name: &str) -> bool {
@@ -1203,24 +1426,94 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     add(&mut tab_controls, 4, auto_ld);
     add(&mut tab_controls, 4, mk_ctrl(hwnd, "STATIC", t(lang, "Wybierz system powyżej, aby wypełnić adres.", "Select an OS above to populate the URL."), 0, 0, 594, 479, 398, 20, ID_DL_STATUS, font_sub, dpi));
 
-    // ── TAB 5: DIAGNOSTYKA & HASH ──
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 196, 608, 25, ID_TOOL_FILE, font_ui, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Wybierz plik…", "Select file…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 644, 196, 108, 25, ID_TOOL_BROWSE, font_ui, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Oblicz sumy", "Compute hashes"), BS_OWNERDRAW | WS_TABSTOP, 0, 758, 196, 118, 25, ID_TOOL_BTN_HASH, font_bold, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj SHA-256", "Copy SHA-256"), BS_PUSHBUTTON | WS_TABSTOP, 0, 882, 196, 110, 25, ID_TOOL_BTN_COPY_SHA, font_ui, dpi));
+    // ── TAB 5: DIAGNOSTYKA (S.M.A.R.T. + DiskMark + Hash/Surface Tools) ──
+    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "S.M.A.R.T. i Info o Dysku", "S.M.A.R.T. & Disk Info"), BS_OWNERDRAW | WS_TABSTOP, 0, 14, 146, 328, 28, ID_DIAG_SUB_SMART, font_bold, dpi));
+    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Benchmark Prędkości (I/O)", "Speed Benchmark (I/O)"), BS_OWNERDRAW | WS_TABSTOP, 0, 346, 146, 328, 28, ID_DIAG_SUB_MARK, font_bold, dpi));
+    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Sumy Hash i Test Nośnika", "File Hash & Surface Scan"), BS_OWNERDRAW | WS_TABSTOP, 0, 678, 146, 328, 28, ID_DIAG_SUB_TOOLS, font_bold, dpi));
 
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "STATIC", t(lang, "Oczekiwany hash:", "Expected hash:"), 0, 0, 28, 232, 128, 22, 791, font_bold, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 160, 229, 832, 24, ID_TOOL_EXPECTED, font_mono, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE, 28, 260, 964, 98, ID_TOOL_HASH_OUT, font_mono, dpi));
+    let mut diag_sub_controls: [Vec<HWND>; 3] = Default::default();
+    let dadd = |dc: &mut [Vec<HWND>; 3], si: usize, h: HWND| dc[si].push(h);
 
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Skan odczytu (bezpieczny)", "Read-only scan (safe)"), BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 434, 212, 34, ID_TOOL_BTN_SCAN_RO, font_ui, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Test błędów i podróbek", "Bad blocks & fake USB test"), BS_PUSHBUTTON | WS_TABSTOP, 0, 250, 434, 224, 34, ID_TOOL_BTN_BADBLOCKS, font_ui, dpi));
+    // Sub-tab 0: S.M.A.R.T. & Disk Info
+    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 28, 224, 656, 240, ID_SMART_COMBO_DISK, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP, 0, 692, 224, 90, 25, ID_SMART_BTN_REFRESH, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj", "Copy"), BS_PUSHBUTTON | WS_TABSTOP, 0, 788, 224, 96, 25, ID_SMART_BTN_COPY, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "BUTTON", t(lang, "Zapisz .txt", "Save .txt"), BS_PUSHBUTTON | WS_TABSTOP, 0, 890, 224, 102, 25, ID_SMART_BTN_SAVE, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 0, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 28, 330, 964, 168, ID_SMART_EDIT_TABLE, font_mono, dpi));
+
+    // Sub-tab 1: Speed Benchmark (CrystalDiskMark-class Direct I/O + IOCP)
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Wolumin:", "Volume:"), 0, 0, 28, 226, 62, 20, 793, font_bold, dpi));
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 92, 223, 316, 220, ID_MARK_COMBO_VOL, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Profil:", "Profile:"), 0, 0, 416, 226, 44, 20, 794, font_bold, dpi));
+    let mprof = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 462, 223, 138, 160, ID_MARK_COMBO_PROFILE, font_ui, dpi);
+    for p in ["Default (CDM)", "NVMe Peak", "Real World", t(lang, "Własny (Custom)", "Custom")] { combo_add(mprof, p); }
+    unsafe { SendMessageW(mprof, CB_SETCURSEL, 0, 0) };
+    dadd(&mut diag_sub_controls, 1, mprof);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Plik:", "Size:"), 0, 0, 608, 226, 32, 20, 795, font_bold, dpi));
+    let msz = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 642, 223, 92, 180, ID_MARK_COMBO_SIZE, font_ui, dpi);
+    for sz in ["64 MiB", "256 MiB", "512 MiB", "1 GiB", "2 GiB", "4 GiB", "8 GiB"] { combo_add(msz, sz); }
+    unsafe { SendMessageW(msz, CB_SETCURSEL, 3, 0) };
+    dadd(&mut diag_sub_controls, 1, msz);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Cykle:", "Passes:"), 0, 0, 742, 226, 42, 20, 796, font_bold, dpi));
+    let mpass = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 786, 223, 52, 140, ID_MARK_COMBO_PASSES, font_ui, dpi);
+    for ps in ["1", "2", "3", "5", "9"] { combo_add(mpass, ps); }
+    unsafe { SendMessageW(mpass, CB_SETCURSEL, 2, 0) };
+    dadd(&mut diag_sub_controls, 1, mpass);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP, 0, 846, 223, 72, 25, ID_MARK_BTN_REFRESH_VOL, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj", "Copy"), BS_PUSHBUTTON | WS_TABSTOP, 0, 922, 223, 70, 25, ID_MARK_BTN_COPY, font_ui, dpi));
+
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Czas:", "Time:"), 0, 0, 28, 258, 38, 20, 797, font_bold, dpi));
+    let mtime = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 68, 255, 58, 140, ID_MARK_COMBO_TIME, font_ui, dpi);
+    for tm in ["1 s", "3 s", "5 s", "10 s"] { combo_add(mtime, tm); }
+    unsafe { SendMessageW(mtime, CB_SETCURSEL, 2, 0) };
+    dadd(&mut diag_sub_controls, 1, mtime);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Dane:", "Fill:"), 0, 0, 134, 258, 38, 20, 798, font_bold, dpi));
+    let mfill = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 174, 255, 88, 100, ID_MARK_COMBO_FILL, font_ui, dpi);
+    combo_add(mfill, t(lang, "Losowe", "Random"));
+    combo_add(mfill, "Zero 0x00");
+    unsafe { SendMessageW(mfill, CB_SETCURSEL, 0, 0) };
+    dadd(&mut diag_sub_controls, 1, mfill);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Tryb:", "Mode:"), 0, 0, 270, 258, 36, 20, 799, font_bold, dpi));
+    let mdir = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 308, 255, 136, 140, ID_MARK_COMBO_DIR, font_ui, dpi);
+    for dr in ["R + W", "R + W + Mix 70/30", t(lang, "Tylko Read", "Read only"), t(lang, "Tylko Write", "Write only")] { combo_add(mdir, dr); }
+    unsafe { SendMessageW(mdir, CB_SETCURSEL, 0, 0) };
+    dadd(&mut diag_sub_controls, 1, mdir);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", t(lang, "Blok:", "Blk:"), 0, 0, 452, 258, 34, 20, 800, font_ui, dpi));
+    let mblk = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 488, 255, 76, 160, ID_MARK_COMBO_BLOCK, font_ui, dpi);
+    for b in ["4 KiB", "16 KiB", "64 KiB", "128 KiB", "512 KiB", "1 MiB", "4 MiB"] { combo_add(mblk, b); }
+    unsafe { SendMessageW(mblk, CB_SETCURSEL, 0, 0) };
+    dadd(&mut diag_sub_controls, 1, mblk);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", "Q:", 0, 0, 572, 258, 18, 20, 801, font_ui, dpi));
+    let mq = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 592, 255, 54, 180, ID_MARK_COMBO_Q, font_ui, dpi);
+    for q in ["1", "2", "4", "8", "16", "32", "64", "128"] { combo_add(mq, q); }
+    unsafe { SendMessageW(mq, CB_SETCURSEL, 5, 0) };
+    dadd(&mut diag_sub_controls, 1, mq);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "STATIC", "T:", 0, 0, 654, 258, 16, 20, 802, font_ui, dpi));
+    let mt = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 672, 255, 50, 160, ID_MARK_COMBO_T, font_ui, dpi);
+    for th in ["1", "2", "4", "8", "16"] { combo_add(mt, th); }
+    unsafe { SendMessageW(mt, CB_SETCURSEL, 0, 0) };
+    dadd(&mut diag_sub_controls, 1, mt);
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "BUTTON", t(lang, "▶ Start Benchmark", "▶ Start Benchmark"), BS_OWNERDRAW | WS_TABSTOP, 0, 736, 253, 256, 29, ID_MARK_BTN_START, font_bold, dpi));
+    dadd(&mut diag_sub_controls, 1, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE, 28, 393, 964, 105, ID_MARK_EDIT_OUT, font_mono, dpi));
+
+    // Sub-tab 2: File Hash & USB Surface Tools (existing ID_TOOL_* preserved)
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 28, 224, 608, 25, ID_TOOL_FILE, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Wybierz plik…", "Select file…"), BS_PUSHBUTTON | WS_TABSTOP, 0, 644, 224, 108, 25, ID_TOOL_BROWSE, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Oblicz sumy", "Compute hashes"), BS_OWNERDRAW | WS_TABSTOP, 0, 758, 224, 118, 25, ID_TOOL_BTN_HASH, font_bold, dpi));
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Kopiuj SHA-256", "Copy SHA-256"), BS_PUSHBUTTON | WS_TABSTOP, 0, 882, 224, 110, 25, ID_TOOL_BTN_COPY_SHA, font_ui, dpi));
+
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Oczekiwany hash:", "Expected hash:"), 0, 0, 28, 257, 128, 22, 791, font_bold, dpi));
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 160, 254, 832, 24, ID_TOOL_EXPECTED, font_mono, dpi));
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "EDIT", "", ES_MULTILINE | ES_READONLY | WS_VSCROLL, WS_EX_CLIENTEDGE, 28, 284, 964, 80, ID_TOOL_HASH_OUT, font_mono, dpi));
+
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Skan odczytu (bezpieczny)", "Read-only scan (safe)"), BS_PUSHBUTTON | WS_TABSTOP, 0, 28, 434, 212, 34, ID_TOOL_BTN_SCAN_RO, font_ui, dpi));
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Test błędów i podróbek", "Bad blocks & fake USB test"), BS_PUSHBUTTON | WS_TABSTOP, 0, 250, 434, 224, 34, ID_TOOL_BTN_BADBLOCKS, font_ui, dpi));
     let rfs_rst = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 628, 439, 108, 120, ID_TOOL_RESTORE_FS, font_ui, dpi);
     for f in ["exFAT", "NTFS", "FAT32"] { combo_add(rfs_rst, f); }
     unsafe { SendMessageW(rfs_rst, CB_SETCURSEL, 0, 0) };
-    add(&mut tab_controls, 5, rfs_rst);
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "BUTTON", t(lang, "Przywróć pojemność USB", "Restore full USB capacity"), BS_OWNERDRAW | WS_TABSTOP, 0, 746, 434, 246, 34, ID_TOOL_BTN_RESTORE, font_bold, dpi));
-    add(&mut tab_controls, 5, mk_ctrl(hwnd, "STATIC", t(lang, "Test błędów i przywracanie pojemności usuwają wszystkie dane na wybranym nośniku USB.", "Bad-block write test and capacity restore erase all data on the selected USB drive."), 0, 0, 28, 478, 964, 18, 792, font_sub, dpi));
+    dadd(&mut diag_sub_controls, 2, rfs_rst);
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "BUTTON", t(lang, "Przywróć pojemność USB", "Restore full USB capacity"), BS_OWNERDRAW | WS_TABSTOP, 0, 746, 434, 246, 34, ID_TOOL_BTN_RESTORE, font_bold, dpi));
+    dadd(&mut diag_sub_controls, 2, mk_ctrl(hwnd, "STATIC", t(lang, "Test błędów i przywracanie pojemności usuwają wszystkie dane na wybranym nośniku USB.", "Bad-block write test and capacity restore erase all data on the selected USB drive."), 0, 0, 28, 478, 964, 18, 792, font_sub, dpi));
 
     let (tx, rx) = channel();
     let mut state = AppState {
@@ -1244,6 +1537,12 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         ventoy_raw_json: serde_json::json!({}),
         active_tab: initial_tab,
         tab_controls,
+        diag_subtab: 0,
+        diag_sub_controls,
+        smart_disks: Vec::new(),
+        smart_report: None,
+        mark_volumes: Vec::new(),
+        mark_report: None,
         worker_rx: rx,
         worker_tx: tx,
         cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -1264,7 +1563,10 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
 
     update_rufus_mode_ui(&state);
     update_unattend_preview(hwnd);
+    update_mark_custom_controls(hwnd, 0);
     refresh_disks_ui(&mut state);
+    refresh_smart_disks_ui(&mut state);
+    refresh_mark_volumes_ui(&mut state);
     append_log(
         &mut state,
         &format!(
@@ -1279,12 +1581,13 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
 }
 
 fn rebuild_language(hwnd: HWND) {
-    let (next_lang, is_admin, tab, logs, last_url, last_fname, last_sha, prev_pv, prev_status) =
+    let (next_lang, is_admin, tab, diag_sub, logs, last_url, last_fname, last_sha, prev_pv, prev_status, prev_smart, prev_mark, prev_hash) =
         APP.with(|cell| {
             let mut guard = cell.borrow_mut();
             let st = guard.as_mut().unwrap();
             let nl = st.lang.toggle();
             let tab = st.active_tab;
+            let ds = st.diag_subtab;
             let adm = st.is_admin;
             let logs = st.log_lines.clone();
             let lu = get_text(dlg(hwnd, ID_DL_URL));
@@ -1297,6 +1600,9 @@ fn rebuild_language(hwnd: HWND) {
                 let txt = get_text(st.lbl_status);
                 if txt.is_empty() { None } else { Some(txt) }
             };
+            let ps = st.smart_report.clone();
+            let pm = st.mark_report.clone();
+            let ph = st.last_hash.clone();
             unsafe {
                 let mut child = windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, 5);
                 while !child.is_null() {
@@ -1312,7 +1618,7 @@ fn rebuild_language(hwnd: HWND) {
                 if !st.dock_brush.is_null() { DeleteObject(st.dock_brush); }
                 if !st.term_brush.is_null() { DeleteObject(st.term_brush); }
             }
-            (nl, adm, tab, logs, lu, lf, ls, pv, pst)
+            (nl, adm, tab, ds, logs, lu, lf, ls, pv, pst, ps, pm, ph)
         });
     build_controls(hwnd, is_admin, next_lang, tab);
     APP.with(|cell| {
@@ -1334,6 +1640,19 @@ fn rebuild_language(hwnd: HWND) {
                 st.dl_suggested_filename = last_fname;
                 st.dl_expected_sha256 = last_sha;
             }
+            if let Some(sr) = prev_smart {
+                set_text(dlg(hwnd, ID_SMART_EDIT_TABLE), &sr.format_table_text(st.lang.is_pl()));
+                st.smart_report = Some(sr);
+            }
+            if let Some(mr) = prev_mark {
+                set_text(dlg(hwnd, ID_MARK_EDIT_OUT), &mr.format_table_text(st.lang.is_pl()));
+                st.mark_report = Some(mr);
+            }
+            if let Some(lh) = prev_hash {
+                st.last_hash = Some(lh);
+                render_hash_output(st);
+            }
+            switch_diag_subtab(st, diag_sub);
         }
     });
     unsafe { InvalidateRect(hwnd, null(), 0) };
@@ -1400,6 +1719,21 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
         // Navigation tabs
         if (ID_NAV_TAB_0..=ID_NAV_TAB_5).contains(&id) {
             switch_tab(state, (id - ID_NAV_TAB_0) as usize);
+            return;
+        }
+
+        // Diagnostics sub-tabs
+        if (ID_DIAG_SUB_SMART..=ID_DIAG_SUB_TOOLS).contains(&id) {
+            switch_diag_subtab(state, (id - ID_DIAG_SUB_SMART) as usize);
+            return;
+        }
+
+        if id == ID_SMART_COMBO_DISK && notif == CBN_SELCHANGE {
+            load_selected_smart_report(state);
+            return;
+        }
+        if id == ID_MARK_COMBO_PROFILE && notif == CBN_SELCHANGE {
+            update_mark_custom_controls(hwnd, combo_cur_sel(dlg(hwnd, ID_MARK_COMBO_PROFILE)));
             return;
         }
 
@@ -2061,7 +2395,71 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
                 });
             }
 
-            // ── Tab 5: Diagnostics & Hash ──
+            // ── Tab 5: Diagnostics (S.M.A.R.T. / DiskMark / Hash & Surface) ──
+            ID_SMART_BTN_REFRESH => {
+                refresh_smart_disks_ui(state);
+                load_selected_smart_report(state);
+                append_log(state, t(state.lang, "Odświeżono dane S.M.A.R.T. dysków.", "Refreshed S.M.A.R.T. disk telemetry."));
+            }
+            ID_SMART_BTN_COPY => {
+                if let Some(ref rep) = state.smart_report {
+                    copy_to_clipboard(hwnd, &rep.format_full_report(state.lang.is_pl()));
+                    append_log(state, t(state.lang, "Skopiowano raport S.M.A.R.T. do schowka.", "Copied S.M.A.R.T. report to clipboard."));
+                }
+            }
+            ID_SMART_BTN_SAVE => {
+                if let Some(ref rep) = state.smart_report {
+                    let def = format!("smart_disk{}.txt", rep.disk_number);
+                    if let Some(out) = save_file_dialog(hwnd, &def, "Pliki tekstowe (*.txt)\0*.txt\0", t(state.lang, "Zapisz raport S.M.A.R.T.", "Save S.M.A.R.T. report")) {
+                        if let Err(e) = std::fs::write(&out, rep.format_full_report(state.lang.is_pl())) {
+                            msgbox(hwnd, "S.M.A.R.T.", &e.to_string(), MB_OK | MB_ICONERROR);
+                        } else {
+                            append_log(state, &format!("Zapisano {}", out.display()));
+                        }
+                    }
+                }
+            }
+            ID_MARK_BTN_REFRESH_VOL => {
+                refresh_mark_volumes_ui(state);
+            }
+            ID_MARK_BTN_COPY => {
+                if let Some(ref rep) = state.mark_report {
+                    copy_to_clipboard(hwnd, &rep.format_table_text(state.lang.is_pl()));
+                    append_log(state, t(state.lang, "Skopiowano wynik benchmarku do schowka.", "Copied benchmark results to clipboard."));
+                }
+            }
+            ID_MARK_BTN_START => {
+                let cfg = match collect_diskmark_config(state) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        msgbox(hwnd, "Benchmark", &e, MB_OK | MB_ICONWARNING);
+                        return;
+                    }
+                };
+                let label = format!(
+                    "{} {} ({})…",
+                    t(state.lang, "Benchmark IOCP na", "IOCP Benchmark on"),
+                    cfg.target_root.display(),
+                    format_bytes(cfg.test_size_bytes)
+                );
+                state.mark_report = None;
+                set_text(dlg(hwnd, ID_MARK_EDIT_OUT), t(state.lang, "Przygotowanie pliku testowego i wątków IOCP…", "Preparing test file and IOCP threads…"));
+                spawn_job(state, &label, false, move |tx, cancel| {
+                    let tx_p = tx.clone();
+                    let tx_part = tx.clone();
+                    let tx_l = tx;
+                    let rep = run_diskmark(
+                        &cfg,
+                        &cancel,
+                        move |p| { let _ = tx_p.send(WorkerMsg::Progress(p)); },
+                        move |r| { let _ = tx_part.send(WorkerMsg::DiskMarkUpdate(r)); },
+                        move |l| { let _ = tx_l.send(WorkerMsg::Log(l)); },
+                    )?;
+                    let seq_r = rep.rows.first().and_then(|r| r.read).map(|m| format!("{:.1} MB/s", m.mb_s)).unwrap_or_else(|| "—".into());
+                    let seq_w = rep.rows.first().and_then(|r| r.write).map(|m| format!("{:.1} MB/s", m.mb_s)).unwrap_or_else(|| "—".into());
+                    Ok(format!("DiskMark zakończony ({} READ / {} WRITE)", seq_r, seq_w))
+                });
+            }
             ID_TOOL_BROWSE => {
                 if let Some(p) = open_file_dialog(hwnd, "Wszystkie pliki (*.*)\0*.*\0", t(state.lang, "Wybierz plik do weryfikacji", "Select file to hash")) {
                     set_text(dlg(hwnd, ID_TOOL_FILE), &p.to_string_lossy());
@@ -2177,6 +2575,22 @@ fn paint_owner_button(dis: &DRAWITEMSTRUCT) {
             return;
         }
 
+        if (ID_DIAG_SUB_SMART..=ID_DIAG_SUB_TOOLS).contains(&id) {
+            let idx = (id - ID_DIAG_SUB_SMART) as usize;
+            draw_diag_subtab(
+                dis.hDC,
+                st.dpi,
+                &dis.rcItem,
+                &txt,
+                st.font_bold,
+                st.font_ui,
+                TAB_ACCENTS[5],
+                idx == st.diag_subtab,
+                pressed,
+            );
+            return;
+        }
+
         let (bg, brd, fg, btn_font) = match id {
             ID_BTN_UAC => {
                 if st.is_admin {
@@ -2284,8 +2698,20 @@ fn paint_window_double_buffered(hwnd: HWND) {
                     draw_step_card(mem_dc, dpi, 14, 396, 992, 114, &k(2), accent, t(lang, "Pobierz obraz", "Download image"), t(lang, "Zapisz na dysk albo prosto na pendrive Ventoy", "Save locally or directly onto Ventoy USB"), st.font_badge, st.font_title, st.font_sub);
                 }
                 _ => {
-                    draw_step_card(mem_dc, dpi, 14, 150, 992, 222, &k(1), accent, t(lang, "Sprawdź sumę kontrolną pliku", "Verify file checksum"), t(lang, "Wklej oczekiwany hash — wynik aktualizuje się od razu", "Paste expected hash for instant match check"), st.font_badge, st.font_title, st.font_sub);
-                    draw_step_card(mem_dc, dpi, 14, 380, 992, 130, &k(2), accent, t(lang, "Diagnostyka i naprawa nośnika USB", "USB diagnostics & restore"), t(lang, "Skan odczytu jest bezpieczny; test zapisu czyści dysk", "Read scan is safe; write test erases the drive"), st.font_badge, st.font_title, st.font_sub);
+                    match st.diag_subtab {
+                        0 => {
+                            draw_step_card(mem_dc, dpi, 14, 182, 992, 328, "INFO", accent, t(lang, "Stan dysku i S.M.A.R.T. (CrystalDiskInfo)", "Drive health & S.M.A.R.T. (CrystalDiskInfo)"), t(lang, "NVMe Identify / Log 02h · ATA SMART · Storage IOCTL", "NVMe Identify / Log 02h · ATA SMART · Storage IOCTL"), st.font_badge, st.font_title, st.font_sub);
+                            draw_smart_summary_strip(mem_dc, dpi, st.smart_report.as_ref(), lang.is_pl(), st.font_badge, st.font_title, st.font_sub, st.font_bold);
+                        }
+                        1 => {
+                            draw_step_card(mem_dc, dpi, 14, 182, 992, 328, "MARK", accent, t(lang, "Benchmark prędkości I/O (CrystalDiskMark)", "I/O Speed Benchmark (CrystalDiskMark)"), t(lang, "Direct I/O (NO_BUFFERING) + Windows IOCP Overlapped", "Direct I/O (NO_BUFFERING) + Windows IOCP Overlapped"), st.font_badge, st.font_title, st.font_sub);
+                            draw_diskmark_bars(mem_dc, dpi, st.mark_report.as_ref(), lang.is_pl(), st.font_badge, st.font_sub, st.font_bold);
+                        }
+                        _ => {
+                            draw_step_card(mem_dc, dpi, 14, 182, 992, 192, &k(1), accent, t(lang, "Sprawdź sumę kontrolną pliku", "Verify file checksum"), t(lang, "Wklej oczekiwany hash — wynik aktualizuje się od razu", "Paste expected hash for instant match check"), st.font_badge, st.font_title, st.font_sub);
+                            draw_step_card(mem_dc, dpi, 14, 382, 992, 128, &k(2), accent, t(lang, "Diagnostyka i naprawa nośnika USB", "USB diagnostics & restore"), t(lang, "Skan odczytu jest bezpieczny; test zapisu czyści dysk", "Read scan is safe; write test erases the drive"), st.font_badge, st.font_title, st.font_sub);
+                        }
+                    }
                 }
             }
 
@@ -2361,6 +2787,19 @@ fn poll_worker_messages() {
                 WorkerMsg::HashResult(res) => {
                     state.last_hash = Some(res);
                     render_hash_output(state);
+                }
+                WorkerMsg::SmartReport(rep) => {
+                    set_text(dlg(state.hwnd, ID_SMART_EDIT_TABLE), &rep.format_table_text(state.lang.is_pl()));
+                    state.smart_report = Some(rep);
+                    unsafe { InvalidateRect(state.hwnd, null(), 0) };
+                }
+                WorkerMsg::DiskMarkUpdate(rep) => {
+                    set_text(dlg(state.hwnd, ID_MARK_EDIT_OUT), &rep.format_table_text(state.lang.is_pl()));
+                    state.mark_report = Some(rep);
+                    if state.active_tab == 5 && state.diag_subtab == 1 {
+                        let brc = RECT { left: s(state.dpi, 26), top: s(state.dpi, 286), right: s(state.dpi, 996), bottom: s(state.dpi, 390) };
+                        unsafe { InvalidateRect(state.hwnd, &brc, 0) };
+                    }
                 }
                 WorkerMsg::ResolvedUrl { url, filename, sha256, status } => {
                     set_text(dlg(state.hwnd, ID_DL_URL), &url);
@@ -2740,8 +3179,9 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
     }
     println!("[PASS] 5  Tab 4 live autounattend.xml updates instantly");
 
-    // 6. Tab 6 Streaming multi-hash & live expected-hash verdict
+    // 6. Tab 6 sub-tab 2: Streaming multi-hash & live expected-hash verdict
     handle_command(hwnd, ID_NAV_TAB_5, 0);
+    handle_command(hwnd, ID_DIAG_SUB_TOOLS, 0);
     set_text(dlg(hwnd, ID_TOOL_FILE), &tmp_iso.to_string_lossy());
     handle_command(hwnd, ID_TOOL_BTN_HASH, 0);
     if !wait_until_idle(30) {
@@ -2762,18 +3202,50 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
     }
     println!("[PASS] 6  Tab 6 streaming multi-hash + live match/mismatch verdict OK");
 
-    // 7. Live PL -> EN -> PL toggle
+    // 7. Tab 6 sub-tab 0: S.M.A.R.T. & Disk Info live read
+    handle_command(hwnd, ID_DIAG_SUB_SMART, 0);
+    handle_command(hwnd, ID_SMART_BTN_REFRESH, 0);
+    pump_messages(10);
+    let smart_tbl = get_text(dlg(hwnd, ID_SMART_EDIT_TABLE));
+    if smart_tbl.trim().is_empty() {
+        return Err("TEST 7 FAILED: S.M.A.R.T. table is empty".to_string());
+    }
+    println!("[PASS] 7  Tab 6 S.M.A.R.T. & Disk Info loaded ({} chars)", smart_tbl.len());
+
+    // 8. Tab 6 sub-tab 1: Real IOCP Speed Benchmark (64 MiB, 1 pass, 1s, RealWorld)
+    handle_command(hwnd, ID_DIAG_SUB_MARK, 0);
+    unsafe {
+        SendMessageW(dlg(hwnd, ID_MARK_COMBO_PROFILE), CB_SETCURSEL, 2, 0); // RealWorld
+        SendMessageW(dlg(hwnd, ID_MARK_COMBO_SIZE), CB_SETCURSEL, 0, 0);    // 64 MiB
+        SendMessageW(dlg(hwnd, ID_MARK_COMBO_PASSES), CB_SETCURSEL, 0, 0);  // 1 pass
+        SendMessageW(dlg(hwnd, ID_MARK_COMBO_TIME), CB_SETCURSEL, 0, 0);    // 1 s
+    }
+    handle_command(hwnd, ID_MARK_BTN_START, 0);
+    if !wait_until_idle(60) {
+        return Err("TEST 8 FAILED: IOCP DiskMark timed out".to_string());
+    }
+    let mark_out = get_text(dlg(hwnd, ID_MARK_EDIT_OUT));
+    if !mark_out.contains("SEQ1M") || !mark_out.contains("RND4K") {
+        return Err(format!("TEST 8 FAILED: Unexpected DiskMark output: '{}'", mark_out));
+    }
+    println!("[PASS] 8  Tab 6 IOCP DiskMark completed cleanly (SEQ1M + RND4K)");
+
+    // 9. Live PL -> EN -> PL toggle preserves Diagnostics sub-view & reports
     handle_command(hwnd, ID_BTN_LANG, 0);
     let en_lbl = get_text(dlg(hwnd, ID_NAV_TAB_4));
     if en_lbl != "5. Download ISO" {
-        return Err(format!("TEST 7A FAILED: Expected EN tab label, got '{}'", en_lbl));
+        return Err(format!("TEST 9A FAILED: Expected EN tab label, got '{}'", en_lbl));
+    }
+    let mark_en = get_text(dlg(hwnd, ID_MARK_EDIT_OUT));
+    if !mark_en.contains("SEQ1M") {
+        return Err("TEST 9B FAILED: DiskMark results lost after PL->EN switch".to_string());
     }
     handle_command(hwnd, ID_BTN_LANG, 0);
     let pl_lbl = get_text(dlg(hwnd, ID_NAV_TAB_4));
     if pl_lbl != "5. Pobierz ISO" {
-        return Err(format!("TEST 7B FAILED: Expected PL tab label, got '{}'", pl_lbl));
+        return Err(format!("TEST 9C FAILED: Expected PL tab label, got '{}'", pl_lbl));
     }
-    println!("[PASS] 7  Live PL ↔ EN toggle preserves state cleanly");
+    println!("[PASS] 9  Live PL ↔ EN toggle preserves state & DiskMark results");
 
     let _ = std::fs::remove_file(&tmp_iso);
     unsafe { DestroyWindow(hwnd) };
@@ -2791,7 +3263,6 @@ pub fn run_screenshot_all(is_admin: bool, out_dir: &Path) -> Result<(), String> 
         (2, "tab2_rufus_pl.png"),
         (3, "tab3_win11_bypass_pl.png"),
         (4, "tab4_downloader_pl.png"),
-        (5, "tab5_tools_pl.png"),
     ];
 
     pump_messages(20);
@@ -2814,6 +3285,49 @@ pub fn run_screenshot_all(is_admin: bool, out_dir: &Path) -> Result<(), String> 
         pump_messages(20);
         screenshot::capture_window_to_png(hwnd, &out_dir.join(fname))?;
     }
+
+    // Tab 5 Sub-view 0: S.M.A.R.T. & Disk Info (live host disk telemetry)
+    APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            switch_tab(st, 5);
+            switch_diag_subtab(st, 0);
+            load_selected_smart_report(st);
+        }
+    });
+    unsafe { InvalidateRect(hwnd, null(), 0); UpdateWindow(hwnd); }
+    pump_messages(20);
+    thread::sleep(std::time::Duration::from_millis(160));
+    screenshot::capture_window_to_png(hwnd, &out_dir.join("tab5_smart_pl.png"))?;
+
+    // Tab 5 Sub-view 1: Speed Benchmark (run a real quick 64 MiB Default 1x1s pass for authentic bars!)
+    APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            switch_diag_subtab(st, 1);
+            unsafe {
+                SendMessageW(dlg(hwnd, ID_MARK_COMBO_PROFILE), CB_SETCURSEL, 0, 0); // Default 4 rows
+                SendMessageW(dlg(hwnd, ID_MARK_COMBO_SIZE), CB_SETCURSEL, 0, 0);    // 64 MiB
+                SendMessageW(dlg(hwnd, ID_MARK_COMBO_PASSES), CB_SETCURSEL, 0, 0);  // 1 pass
+                SendMessageW(dlg(hwnd, ID_MARK_COMBO_TIME), CB_SETCURSEL, 0, 0);    // 1 s
+            }
+        }
+    });
+    handle_command(hwnd, ID_MARK_BTN_START, 0);
+    let _ = wait_until_idle(90);
+    unsafe { InvalidateRect(hwnd, null(), 0); UpdateWindow(hwnd); }
+    pump_messages(20);
+    thread::sleep(std::time::Duration::from_millis(160));
+    screenshot::capture_window_to_png(hwnd, &out_dir.join("tab5_diskmark_pl.png"))?;
+
+    // Tab 5 Sub-view 2: Hash & USB Surface Tools
+    APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            switch_diag_subtab(st, 2);
+        }
+    });
+    unsafe { InvalidateRect(hwnd, null(), 0); UpdateWindow(hwnd); }
+    pump_messages(20);
+    thread::sleep(std::time::Duration::from_millis(160));
+    screenshot::capture_window_to_png(hwnd, &out_dir.join("tab5_tools_pl.png"))?;
 
     // English view capture (Tab 4 Downloader to showcase clean EN translation too)
     rebuild_language(hwnd);
