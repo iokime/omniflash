@@ -1,8 +1,11 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::mem::zeroed;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -166,6 +169,7 @@ impl MountedIso {
         // Fallback: use PowerShell Get-DiskImage mount volume lookup (handles CDROM devices cleanly)
         if mount_root.is_none() {
             if let Ok(out) = Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
                     "-Command",
@@ -226,6 +230,7 @@ impl PsMountedIso {
             escaped
         );
         let out = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-Command", &script])
             .output()
             .map_err(|e| format!("Mount-DiskImage failed: {}", e))?;
@@ -247,6 +252,7 @@ impl Drop for PsMountedIso {
     fn drop(&mut self) {
         let escaped = self.iso_path.to_string_lossy().replace('\'', "''");
         let _ = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
                 "-Command",
@@ -396,6 +402,7 @@ fn run_format_com(letter: &str, fs_arg: &str, label: &str, quick: bool) -> Resul
         args.push("/Q".to_string());
     }
     let out = Command::new("format.com")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(&args)
         .output()
         .map_err(|e| format!("format.com failed: {}", e))?;
@@ -628,6 +635,7 @@ where
             let letter = wait_for_partition_letter(opts.disk_number, start_off, 8000)
                 .ok_or_else(|| "Windows did not mount Syslinux partition.".to_string())?;
             let out = Command::new(sl_dir.join("syslinux64.exe"))
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(["-m", "-a", "-d", "/syslinux", &letter])
                 .output()
                 .map_err(|e| format!("syslinux64.exe failed: {}", e))?;
@@ -801,6 +809,7 @@ where
                 on_log("Splitting >4 GiB sources\\install.wim into FAT32-safe SWM chunks via DISM...".to_string());
                 let swm_dst = dst_root.join("sources").join("install.swm");
                 let out = Command::new("dism.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args([
                         "/Split-Image",
                         &format!("/ImageFile:{}", install_wim.display()),
@@ -879,6 +888,7 @@ where
             let idx = opts.wintogo_index.max(1);
             on_log(format!("Applying image index {} to {} via DISM (this takes several minutes)...", idx, os_letter));
             let out = Command::new("dism.exe")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "/Apply-Image",
                     &format!("/ImageFile:{}", wim.display()),
@@ -894,6 +904,7 @@ where
             // Configure EFI boot via bcdboot
             if let Some(esp_letter) = wait_for_partition_letter(opts.disk_number, esp_off, 5000) {
                 let _ = Command::new("bcdboot.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args([
                         &format!(r"{}\Windows", os_letter),
                         "/s",
@@ -992,6 +1003,7 @@ where
             if dst_root.join("syslinux").is_dir() {
                 let sl_dir = ensure_syslinux_dir()?;
                 let _ = Command::new(sl_dir.join("syslinux64.exe"))
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args(["-m", "-a", "-d", "/syslinux", &letter])
                     .output();
                 write_mbr_boot_code(opts.disk_number, MBR_SYSLINUX)?;

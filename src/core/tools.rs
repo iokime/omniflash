@@ -3,8 +3,11 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::fs::File;
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -374,6 +377,7 @@ where
     let fs_arg = if filesystem.eq_ignore_ascii_case("NTFS") { "NTFS" } else { "EXFAT" };
     on_log(format!("Running format.com {} /FS:{} /Q /V:{} /Y ...", letter, fs_arg, lbl));
     let out = Command::new("format.com")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             letter.as_str(),
             &format!("/FS:{}", fs_arg),

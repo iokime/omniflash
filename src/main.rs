@@ -94,6 +94,7 @@ fn main() {
                 | "--hash"
                 | "--generate-unattend"
                 | "--screenshot-all"
+                | "--test-ui"
         )
     });
 
@@ -117,7 +118,8 @@ fn main() {
                omniflash.exe --inspect-iso <path>    Inspect ISO-9660/UDF/El Torito/WIM metadata\n\
                omniflash.exe --hash <path>           Compute MD5/SHA-1/SHA-256/SHA-512\n\
                omniflash.exe --generate-unattend <p> Write default Win11 bypass autounattend.xml\n\
-               omniflash.exe --screenshot-all <dir>  Capture live PNG screenshots of all 6 tabs",
+               omniflash.exe --screenshot-all <dir>  Capture live PNG screenshots of all 6 tabs\n\
+               omniflash.exe --test-ui               Run automated E2E GUI verification",
             APP_VERSION
         );
         return;
@@ -197,6 +199,19 @@ fn main() {
 
     let elevated = is_elevated();
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
+
+    if args.iter().any(|a| a == "--test-ui") {
+        match ui::run_automated_ui_tests(elevated) {
+            Ok(()) => {
+                println!("ALL E2E GUI TESTS PASSED (7/7)");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("E2E GUI TEST FAILED: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
 
     if let Some(i) = args.iter().position(|a| a == "--screenshot-all") {
         let dir = args
