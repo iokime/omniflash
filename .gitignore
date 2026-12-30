@@ -1,0 +1,7 @@
+/target/
+/vendor-cache/
+*.pdb
+*.user
+*.log
+.DS_Store
+Thumbs.db
