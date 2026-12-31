@@ -1,20 +1,112 @@
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+
 use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, Rectangle, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, HDC, HFONT, PS_SOLID, TRANSPARENT,
+    CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject, SetBkMode, SetTextColor,
+    DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, TRANSPARENT,
 };
 
 use crate::core::disks::to_wide;
+
+// Minimal zero-dependency GDI+ Flat API bindings for crisp anti-aliased rendering
+#[repr(C)]
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: usize,
+    suppress_background_thread: i32,
+    suppress_external_codecs: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpPointF {
+    x: f32,
+    y: f32,
+}
+
+#[link(name = "gdiplus")]
+extern "system" {
+    fn GdiplusStartup(
+        token: *mut usize,
+        input: *const GdiplusStartupInput,
+        output: *mut c_void,
+    ) -> i32;
+    fn GdipCreateFromHDC(hdc: HDC, graphics: *mut *mut c_void) -> i32;
+    fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
+    fn GdipSetSmoothingMode(graphics: *mut c_void, mode: i32) -> i32;
+    fn GdipSetPixelOffsetMode(graphics: *mut c_void, mode: i32) -> i32;
+    fn GdipCreatePath(fill_mode: i32, path: *mut *mut c_void) -> i32;
+    fn GdipDeletePath(path: *mut c_void) -> i32;
+    fn GdipAddPathArc(
+        path: *mut c_void,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+    ) -> i32;
+    fn GdipAddPathLine(path: *mut c_void, x1: f32, y1: f32, x2: f32, y2: f32) -> i32;
+    fn GdipClosePathFigure(path: *mut c_void) -> i32;
+    fn GdipCreateSolidFill(color: u32, brush: *mut *mut c_void) -> i32;
+    fn GdipDeleteBrush(brush: *mut c_void) -> i32;
+    fn GdipFillPath(graphics: *mut c_void, brush: *mut c_void, path: *mut c_void) -> i32;
+    fn GdipCreatePen1(color: u32, width: f32, unit: i32, pen: *mut *mut c_void) -> i32;
+    fn GdipDeletePen(pen: *mut c_void) -> i32;
+    fn GdipDrawPath(graphics: *mut c_void, pen: *mut c_void, path: *mut c_void) -> i32;
+    fn GdipFillEllipse(
+        graphics: *mut c_void,
+        brush: *mut c_void,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> i32;
+    fn GdipFillPolygon(
+        graphics: *mut c_void,
+        brush: *mut c_void,
+        points: *const GpPointF,
+        count: i32,
+        fill_mode: i32,
+    ) -> i32;
+}
+
+const SMOOTHING_MODE_ANTI_ALIAS: i32 = 4;
+const PIXEL_OFFSET_MODE_HALF: i32 = 4;
+const UNIT_PIXEL: i32 = 2;
+
+fn ensure_gdiplus() {
+    static GDIPLUS_TOKEN: OnceLock<usize> = OnceLock::new();
+    GDIPLUS_TOKEN.get_or_init(|| unsafe {
+        let mut token = 0usize;
+        let input = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: 0,
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        let _ = GdiplusStartup(&mut token, &input, null_mut());
+        token
+    });
+}
+
+pub const fn colorref_to_argb(c: COLORREF, alpha: u8) -> u32 {
+    let r = c & 0xFF;
+    let g = (c >> 8) & 0xFF;
+    let b = (c >> 16) & 0xFF;
+    ((alpha as u32) << 24) | (r << 16) | (g << 8) | b
+}
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-// Slate + vibrant tool-accent design system
-pub const CLR_HEADER_BG: COLORREF = rgb(15, 23, 42);     // #0F172A
+// Unified slate + vibrant tool-accent design system
+pub const CLR_HEADER_BG: COLORREF = rgb(11, 17, 32);     // #0B1120
 pub const CLR_HEADER_MUTED: COLORREF = rgb(148, 163, 184); // #94A3B8
-pub const CLR_HWBAR_BG: COLORREF = rgb(248, 250, 252);   // #F8FAFC
+pub const CLR_HWBAR_BG: COLORREF = rgb(255, 255, 255);   // #FFFFFF
 pub const CLR_CANVAS: COLORREF = rgb(238, 242, 246);     // #EEF2F6
 pub const CLR_CARD_BG: COLORREF = rgb(255, 255, 255);    // #FFFFFF
 pub const CLR_CARD_HDR: COLORREF = rgb(248, 250, 252);   // #F8FAFC
@@ -31,13 +123,13 @@ pub const CLR_DISABLED_BG: COLORREF = rgb(226, 232, 240);
 pub const CLR_DISABLED_TXT: COLORREF = rgb(148, 163, 184);
 pub const CLR_BADGE_USB: COLORREF = rgb(30, 41, 59);     // #1E293B
 
-// Active Operations dark console dock palette
-pub const CLR_DOCK_ZONE: COLORREF = rgb(15, 23, 42);     // #0F172A
-pub const CLR_DOCK_BG: COLORREF = rgb(24, 33, 52);       // #182134
-pub const CLR_DOCK_HDR: COLORREF = rgb(30, 41, 59);      // #1E293B
-pub const CLR_DOCK_BORDER: COLORREF = rgb(51, 65, 85);   // #334155
+// Active Operations dark console dock palette (matches header #0B1120)
+pub const CLR_DOCK_ZONE: COLORREF = rgb(11, 17, 32);     // #0B1120
+pub const CLR_DOCK_BG: COLORREF = rgb(19, 28, 46);       // #131C2E
+pub const CLR_DOCK_HDR: COLORREF = rgb(26, 37, 58);      // #1A253A
+pub const CLR_DOCK_BORDER: COLORREF = rgb(44, 58, 82);   // #2C3A52
 pub const CLR_DOCK_METRICS: COLORREF = rgb(56, 189, 248);// #38BDF8
-pub const CLR_TERM_BG: COLORREF = rgb(11, 17, 32);       // #0B1120
+pub const CLR_TERM_BG: COLORREF = rgb(9, 14, 26);        // #090E1A
 pub const CLR_TERM_TEXT: COLORREF = rgb(203, 213, 225);  // #CBD5E1
 
 // Per-tab accent palette
@@ -87,6 +179,191 @@ pub fn fill_rect_color(hdc: HDC, rc: &RECT, color: COLORREF) {
     }
 }
 
+fn build_round_rect_path(path: *mut c_void, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let d = (r * 2.0).min(w).min(h).max(0.0);
+    unsafe {
+        if d <= 0.5 {
+            GdipAddPathLine(path, x, y, x + w, y);
+            GdipAddPathLine(path, x + w, y, x + w, y + h);
+            GdipAddPathLine(path, x + w, y + h, x, y + h);
+            GdipClosePathFigure(path);
+            return;
+        }
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+    }
+}
+
+fn build_top_round_rect_path(path: *mut c_void, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let d = (r * 2.0).min(w).min(h * 2.0).max(0.0);
+    unsafe {
+        if d <= 0.5 {
+            GdipAddPathLine(path, x, y, x + w, y);
+            GdipAddPathLine(path, x + w, y, x + w, y + h);
+            GdipAddPathLine(path, x + w, y + h, x, y + h);
+            GdipClosePathFigure(path);
+            return;
+        }
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathLine(path, x + w, y + h, x, y + h);
+        GdipClosePathFigure(path);
+    }
+}
+
+pub fn draw_aa_rounded_box(
+    hdc: HDC,
+    rc: &RECT,
+    radius: f32,
+    fill_argb: u32,
+    border_argb: u32,
+    border_width: f32,
+) {
+    ensure_gdiplus();
+    let w = (rc.right - rc.left) as f32;
+    let h = (rc.bottom - rc.top) as f32;
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let inset = if border_width > 0.0 && (border_argb >> 24) > 0 {
+        border_width * 0.5
+    } else {
+        0.0
+    };
+    let x = rc.left as f32 + inset;
+    let y = rc.top as f32 + inset;
+    let rw = (w - inset * 2.0).max(1.0);
+    let rh = (h - inset * 2.0).max(1.0);
+    let rr = (radius - inset).max(0.0);
+
+    unsafe {
+        let mut g: *mut c_void = null_mut();
+        if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
+            return;
+        }
+        GdipSetSmoothingMode(g, SMOOTHING_MODE_ANTI_ALIAS);
+        GdipSetPixelOffsetMode(g, PIXEL_OFFSET_MODE_HALF);
+
+        let mut path: *mut c_void = null_mut();
+        if GdipCreatePath(0, &mut path) == 0 && !path.is_null() {
+            build_round_rect_path(path, x, y, rw, rh, rr);
+            if (fill_argb >> 24) > 0 {
+                let mut br: *mut c_void = null_mut();
+                if GdipCreateSolidFill(fill_argb, &mut br) == 0 && !br.is_null() {
+                    GdipFillPath(g, br, path);
+                    GdipDeleteBrush(br);
+                }
+            }
+            if border_width > 0.0 && (border_argb >> 24) > 0 {
+                let mut pen: *mut c_void = null_mut();
+                if GdipCreatePen1(border_argb, border_width, UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+                    GdipDrawPath(g, pen, path);
+                    GdipDeletePen(pen);
+                }
+            }
+            GdipDeletePath(path);
+        }
+        GdipDeleteGraphics(g);
+    }
+}
+
+pub fn draw_aa_top_rounded_fill(hdc: HDC, rc: &RECT, radius: f32, fill_argb: u32) {
+    ensure_gdiplus();
+    let w = (rc.right - rc.left) as f32;
+    let h = (rc.bottom - rc.top) as f32;
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    unsafe {
+        let mut g: *mut c_void = null_mut();
+        if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
+            return;
+        }
+        GdipSetSmoothingMode(g, SMOOTHING_MODE_ANTI_ALIAS);
+        GdipSetPixelOffsetMode(g, PIXEL_OFFSET_MODE_HALF);
+        let mut path: *mut c_void = null_mut();
+        if GdipCreatePath(0, &mut path) == 0 && !path.is_null() {
+            build_top_round_rect_path(path, rc.left as f32, rc.top as f32, w, h, radius);
+            let mut br: *mut c_void = null_mut();
+            if GdipCreateSolidFill(fill_argb, &mut br) == 0 && !br.is_null() {
+                GdipFillPath(g, br, path);
+                GdipDeleteBrush(br);
+            }
+            GdipDeletePath(path);
+        }
+        GdipDeleteGraphics(g);
+    }
+}
+
+pub fn draw_aa_circle(hdc: HDC, cx: f32, cy: f32, radius: f32, fill_argb: u32) {
+    ensure_gdiplus();
+    unsafe {
+        let mut g: *mut c_void = null_mut();
+        if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
+            return;
+        }
+        GdipSetSmoothingMode(g, SMOOTHING_MODE_ANTI_ALIAS);
+        GdipSetPixelOffsetMode(g, PIXEL_OFFSET_MODE_HALF);
+        let mut br: *mut c_void = null_mut();
+        if GdipCreateSolidFill(fill_argb, &mut br) == 0 && !br.is_null() {
+            GdipFillEllipse(g, br, cx - radius, cy - radius, radius * 2.0, radius * 2.0);
+            GdipDeleteBrush(br);
+        }
+        GdipDeleteGraphics(g);
+    }
+}
+
+pub fn draw_brand_logo(hdc: HDC, dpi: u32, x: i32, y: i32, size: i32, accent: COLORREF) {
+    ensure_gdiplus();
+    let s = |v: i32| scale_px(dpi, v) as f32;
+    let fx = s(x);
+    let fy = s(y);
+    let fs = s(size);
+    let rc = RECT {
+        left: fx as i32,
+        top: fy as i32,
+        right: (fx + fs) as i32,
+        bottom: (fy + fs) as i32,
+    };
+    draw_aa_rounded_box(
+        hdc,
+        &rc,
+        fs * 0.24,
+        colorref_to_argb(accent, 255),
+        colorref_to_argb(lighten(accent, 45), 140),
+        1.0,
+    );
+    // Crisp white lightning bolt glyph representing fast USB flashing
+    let px = |nx: f32| fx + nx * fs;
+    let py = |ny: f32| fy + ny * fs;
+    let pts = [
+        GpPointF { x: px(0.57), y: py(0.16) },
+        GpPointF { x: px(0.28), y: py(0.55) },
+        GpPointF { x: px(0.49), y: py(0.55) },
+        GpPointF { x: px(0.43), y: py(0.84) },
+        GpPointF { x: px(0.73), y: py(0.44) },
+        GpPointF { x: px(0.52), y: py(0.44) },
+    ];
+    unsafe {
+        let mut g: *mut c_void = null_mut();
+        if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
+            return;
+        }
+        GdipSetSmoothingMode(g, SMOOTHING_MODE_ANTI_ALIAS);
+        GdipSetPixelOffsetMode(g, PIXEL_OFFSET_MODE_HALF);
+        let mut br: *mut c_void = null_mut();
+        if GdipCreateSolidFill(0xFFFF_FFFF, &mut br) == 0 && !br.is_null() {
+            GdipFillPolygon(g, br, pts.as_ptr(), pts.len() as i32, 0);
+            GdipDeleteBrush(br);
+        }
+        GdipDeleteGraphics(g);
+    }
+    let _ = null::<c_void>();
+}
+
 pub fn draw_rounded_box(
     hdc: HDC,
     rc: &RECT,
@@ -95,17 +372,14 @@ pub fn draw_rounded_box(
     border: COLORREF,
     border_width: i32,
 ) {
-    unsafe {
-        let br = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, border_width, border);
-        let old_br = SelectObject(hdc, br);
-        let old_pen = SelectObject(hdc, pen);
-        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        DeleteObject(br);
-        DeleteObject(pen);
-    }
+    draw_aa_rounded_box(
+        hdc,
+        rc,
+        radius as f32,
+        colorref_to_argb(fill, 255),
+        colorref_to_argb(border, 255),
+        border_width.max(0) as f32,
+    );
 }
 
 const DT_NOPREFIX: u32 = 0x0000_0800;
@@ -154,7 +428,7 @@ pub fn draw_step_card(
     let rad = s(8);
     draw_rounded_box(hdc, &card_rc, rad, CLR_CARD_BG, CLR_BORDER, 1);
 
-    // Subtle header band inside card (inset 1px from border)
+    // Subtle header band inside card (inset 1px from border, smooth anti-aliased top corners)
     let hdr_h = s(36);
     let hdr_rc = RECT {
         left: card_rc.left + 1,
@@ -162,25 +436,7 @@ pub fn draw_step_card(
         right: card_rc.right - 1,
         bottom: card_rc.top + hdr_h,
     };
-    unsafe {
-        let br = CreateSolidBrush(CLR_CARD_HDR);
-        let pen = CreatePen(PS_SOLID, 1, CLR_CARD_HDR);
-        let old_b = SelectObject(hdc, br);
-        let old_p = SelectObject(hdc, pen);
-        RoundRect(hdc, hdr_rc.left, hdr_rc.top, hdr_rc.right, hdr_rc.bottom + s(4), s(6), s(6));
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-        DeleteObject(br);
-        DeleteObject(pen);
-    }
-    // Square bottom of header strip + divider line
-    let sq_rc = RECT {
-        left: hdr_rc.left,
-        top: hdr_rc.bottom - s(6),
-        right: hdr_rc.right,
-        bottom: hdr_rc.bottom,
-    };
-    fill_rect_color(hdc, &sq_rc, CLR_CARD_HDR);
+    draw_aa_top_rounded_fill(hdc, &hdr_rc, (rad - 1).max(2) as f32, colorref_to_argb(CLR_CARD_HDR, 255));
     let div_rc = RECT {
         left: card_rc.left + 1,
         top: hdr_rc.bottom,
@@ -399,6 +655,105 @@ pub fn draw_progress_bar(
     }
 }
 
+pub fn draw_app_header(
+    hdc: HDC,
+    dpi: u32,
+    client_w: i32,
+    accent: COLORREF,
+    version: &str,
+    is_pl: bool,
+    font_header: HFONT,
+    font_badge: HFONT,
+    font_sub: HFONT,
+) {
+    let s = |v: i32| scale_px(dpi, v);
+    // Unified dark header bar (#0B1120) matching bottom dock
+    fill_rect_color(hdc, &RECT { left: 0, top: 0, right: client_w, bottom: s(54) }, CLR_HEADER_BG);
+    // Crisp 2px top accent line reflecting active tool color
+    fill_rect_color(hdc, &RECT { left: 0, top: 0, right: client_w, bottom: s(2).max(2) }, accent);
+    // Clean bottom hairline
+    fill_rect_color(hdc, &RECT { left: 0, top: s(53), right: client_w, bottom: s(54) }, rgb(30, 41, 59));
+
+    // Anti-aliased geometric brand logo mark
+    draw_brand_logo(hdc, dpi, 16, 12, 30, accent);
+
+    // Title + sleek version pill
+    draw_text_in(
+        hdc,
+        &RECT { left: s(56), top: s(7), right: s(190), bottom: s(31) },
+        "OmniFlash",
+        font_header,
+        CLR_WHITE,
+        DT_LEFT,
+    );
+    let ver_rc = RECT { left: s(160), top: s(11), right: s(212), bottom: s(27) };
+    draw_aa_rounded_box(
+        hdc,
+        &ver_rc,
+        s(8) as f32,
+        colorref_to_argb(CLR_DOCK_HDR, 255),
+        colorref_to_argb(CLR_DOCK_BORDER, 255),
+        1.0,
+    );
+    draw_text_in(hdc, &ver_rc, &format!("v{}", version), font_badge, CLR_DOCK_METRICS, DT_CENTER);
+
+    // Concise subtitle
+    draw_text_in(
+        hdc,
+        &RECT { left: s(56), top: s(30), right: s(680), bottom: s(48) },
+        if is_pl {
+            "Obrazy USB  ·  Multi-Boot Ventoy  ·  Instalatory OS  ·  Diagnostyka"
+        } else {
+            "USB Imaging  ·  Ventoy Multi-Boot  ·  OS Installers  ·  Diagnostics"
+        },
+        font_sub,
+        CLR_HEADER_MUTED,
+        DT_LEFT,
+    );
+}
+
+pub fn draw_header_pill_button(
+    hdc: HDC,
+    dpi: u32,
+    rc: &RECT,
+    text: &str,
+    font: HFONT,
+    parent_bg: COLORREF,
+    fill_clr: COLORREF,
+    border_clr: COLORREF,
+    fg_clr: COLORREF,
+    dot_clr: Option<COLORREF>,
+    pressed: bool,
+) {
+    // Paint parent surface behind rc so anti-aliased corners are 100% seamless (zero white dots!)
+    fill_rect_color(hdc, rc, parent_bg);
+    let fill = if pressed { darken(fill_clr, 0.80) } else { fill_clr };
+    let rad = scale_px(dpi, 7) as f32;
+    draw_aa_rounded_box(
+        hdc,
+        rc,
+        rad,
+        colorref_to_argb(fill, 255),
+        colorref_to_argb(border_clr, 255),
+        1.0,
+    );
+    if let Some(dc) = dot_clr {
+        let dot_r = (scale_px(dpi, 3) as f32).max(2.5);
+        let cx = rc.left as f32 + scale_px(dpi, 14) as f32;
+        let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+        draw_aa_circle(hdc, cx, cy, dot_r, colorref_to_argb(dc, 255));
+        let txt_rc = RECT {
+            left: rc.left + scale_px(dpi, 22),
+            top: rc.top,
+            right: rc.right - scale_px(dpi, 8),
+            bottom: rc.bottom,
+        };
+        draw_text_in(hdc, &txt_rc, text, font, fg_clr, DT_CENTER);
+    } else {
+        draw_text_in(hdc, rc, text, font, fg_clr, DT_CENTER);
+    }
+}
+
 pub fn draw_operations_dock(
     hdc: HDC,
     dpi: u32,
@@ -407,23 +762,30 @@ pub fn draw_operations_dock(
     accent: COLORREF,
     busy: bool,
     state: ProgressVisual,
+    status_text: &str,
+    metrics_text: &str,
     anim_tick: u32,
     elapsed_secs: Option<u64>,
     is_pl: bool,
     font_badge: HFONT,
     font_title: HFONT,
+    font_bold: HFONT,
+    font_mono: HFONT,
 ) {
     let s = |v: i32| scale_px(dpi, v);
     let pulse = pulse_wave(anim_tick, 24);
 
-    let (sep_color, border_color, border_w, pill_bg, pill_fg, pill_text) = if busy {
-        let active_clr = lighten(accent, 20);
-        let pill_pulse = lighten(accent, (pulse * 22.0) as u8);
+    let (sep_color, border_color, border_w, pill_bg, pill_brd, pill_fg, dot_clr, status_clr, pill_text) = if busy {
+        let active_clr = lighten(accent, 18);
+        let pill_fill = darken(accent, 0.35 + pulse * 0.08);
         (
             active_clr,
-            lighten(accent, 24),
-            2,
-            pill_pulse,
+            lighten(accent, 22),
+            1.5f32,
+            pill_fill,
+            lighten(accent, 35),
+            CLR_WHITE,
+            lighten(accent, 55),
             CLR_WHITE,
             if is_pl { "W TOKU" } else { "RUNNING" },
         )
@@ -431,64 +793,74 @@ pub fn draw_operations_dock(
         match state {
             ProgressVisual::Cancelled(_) => (
                 rgb(100, 116, 139),
-                rgb(100, 116, 139),
-                1,
                 rgb(71, 85, 105),
-                rgb(241, 245, 249),
-                if is_pl { "■ PRZERWANO" } else { "■ STOPPED" },
+                1.0,
+                rgb(30, 41, 59),
+                rgb(100, 116, 139),
+                rgb(226, 232, 240),
+                rgb(148, 163, 184),
+                rgb(203, 213, 225),
+                if is_pl { "PRZERWANO" } else { "STOPPED" },
             ),
             ProgressVisual::Warning => (
                 CLR_WARNING,
+                rgb(146, 98, 22),
+                1.0,
+                rgb(54, 34, 14),
                 CLR_WARNING,
-                1,
+                rgb(252, 211, 77),
                 CLR_WARNING,
-                CLR_HEADER_BG,
-                if is_pl { "⚠ UWAGA" } else { "⚠ WARNING" },
+                rgb(252, 211, 77),
+                if is_pl { "UWAGA" } else { "WARNING" },
             ),
             ProgressVisual::Success => (
                 CLR_SUCCESS,
+                rgb(22, 112, 82),
+                1.0,
+                rgb(13, 47, 42),
                 CLR_SUCCESS,
-                1,
-                CLR_SUCCESS,
-                CLR_WHITE,
-                if is_pl { "✓ UKOŃCZONO" } else { "✓ COMPLETED" },
+                rgb(110, 231, 183),
+                rgb(52, 211, 153),
+                rgb(52, 211, 153),
+                if is_pl { "UKOŃCZONO" } else { "COMPLETED" },
             ),
             ProgressVisual::Error => (
                 CLR_ERROR,
+                rgb(153, 42, 42),
+                1.0,
+                rgb(58, 20, 24),
                 CLR_ERROR,
-                1,
+                rgb(252, 165, 165),
                 CLR_ERROR,
-                CLR_WHITE,
-                if is_pl { "✗ BŁĄD" } else { "✗ ERROR" },
+                rgb(252, 165, 165),
+                if is_pl { "BŁĄD" } else { "ERROR" },
             ),
             _ => (
-                rgb(71, 85, 105),
+                rgb(44, 58, 82),
                 CLR_DOCK_BORDER,
-                1,
-                rgb(51, 65, 85),
+                1.0,
+                rgb(20, 30, 48),
+                rgb(56, 72, 99),
                 rgb(203, 213, 225),
-                if is_pl { "● BEZCZYNNE" } else { "● IDLE" },
+                rgb(100, 116, 139),
+                rgb(241, 245, 249),
+                if is_pl { "BEZCZYNNE" } else { "IDLE" },
             ),
         }
     };
 
-    // Full-width dark lower zone clearly separated from light canvas above
+    // Full-width dark lower dock zone (#0B1120 — matches header!)
     let zone_rc = RECT {
         left: 0,
-        top: s(540),
+        top: s(544),
         right: client_w,
         bottom: client_h,
     };
     fill_rect_color(hdc, &zone_rc, CLR_DOCK_ZONE);
 
-    // State-reactive 3px structural separator bar (+ traveling light pulse while busy)
-    let sep_rc = RECT {
-        left: 0,
-        top: s(540),
-        right: client_w,
-        bottom: s(543),
-    };
-    fill_rect_color(hdc, &sep_rc, sep_color);
+    // Sleek 2px state-reactive top separator beam (+ traveling pulse while busy)
+    let sep_h = s(2).max(2);
+    fill_rect_color(hdc, &RECT { left: 0, top: s(544), right: client_w, bottom: s(544) + sep_h }, sep_color);
     if busy && client_w > 0 {
         let beam_w = s(180);
         let travel = (client_w + beam_w).max(1);
@@ -498,135 +870,155 @@ pub fn draw_operations_dock(
         if br > bl {
             fill_rect_color(
                 hdc,
-                &RECT { left: bl, top: s(540), right: br, bottom: s(543) },
+                &RECT { left: bl, top: s(544), right: br, bottom: s(544) + sep_h },
                 lighten(accent, 65),
             );
         }
     }
 
-    // Operations console card
+    // Main dark console card
     let card_rc = RECT {
         left: s(14),
-        top: s(550),
+        top: s(554),
         right: s(1006),
-        bottom: s(744),
+        bottom: s(748),
     };
-    draw_rounded_box(hdc, &card_rc, s(8), CLR_DOCK_BG, border_color, border_w);
+    let card_rad = s(8) as f32;
+    draw_aa_rounded_box(
+        hdc,
+        &card_rc,
+        card_rad,
+        colorref_to_argb(CLR_DOCK_BG, 255),
+        colorref_to_argb(border_color, 255),
+        border_w,
+    );
 
-    // Console header strip inset inside card
-    let inset = border_w.max(1);
-    let hdr_top = card_rc.top + inset;
-    let hdr_bottom = s(586);
+    // Smooth anti-aliased top header strip inside card
+    let inset = border_w.ceil() as i32;
     let hdr_rc = RECT {
         left: card_rc.left + inset,
-        top: hdr_top,
+        top: card_rc.top + inset,
         right: card_rc.right - inset,
-        bottom: hdr_bottom,
+        bottom: s(590),
     };
-    unsafe {
-        let br = CreateSolidBrush(CLR_DOCK_HDR);
-        let pen = CreatePen(PS_SOLID, 1, CLR_DOCK_HDR);
-        let ob = SelectObject(hdc, br);
-        let op = SelectObject(hdc, pen);
-        RoundRect(hdc, hdr_rc.left, hdr_rc.top, hdr_rc.right, hdr_rc.bottom + s(4), s(6), s(6));
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(br);
-        DeleteObject(pen);
-    }
-    let sq_rc = RECT {
-        left: hdr_rc.left,
-        top: hdr_rc.bottom - s(6),
-        right: hdr_rc.right,
-        bottom: hdr_rc.bottom,
-    };
-    fill_rect_color(hdc, &sq_rc, CLR_DOCK_HDR);
-    let hdr_div = RECT {
-        left: hdr_rc.left,
-        top: hdr_bottom,
-        right: hdr_rc.right,
-        bottom: hdr_bottom + 1,
-    };
-    fill_rect_color(hdc, &hdr_div, CLR_DOCK_BORDER);
+    draw_aa_top_rounded_fill(hdc, &hdr_rc, (card_rad - 1.0).max(2.0), colorref_to_argb(CLR_DOCK_HDR, 255));
+    fill_rect_color(
+        hdc,
+        &RECT { left: hdr_rc.left, top: hdr_rc.bottom, right: hdr_rc.right, bottom: hdr_rc.bottom + 1 },
+        CLR_DOCK_BORDER,
+    );
 
-    // State pill badge (+ 3 animated GDI activity dots while busy)
+    // Sleek dark state pill with anti-aliased dot (or animated 3-dot wave while busy)
     let pill_rc = RECT {
         left: s(26),
-        top: s(558),
-        right: s(138),
-        bottom: s(578),
+        top: s(562),
+        right: s(140),
+        bottom: s(582),
     };
-    draw_rounded_box(hdc, &pill_rc, s(6), pill_bg, pill_bg, 1);
+    draw_aa_rounded_box(
+        hdc,
+        &pill_rc,
+        s(10) as f32,
+        colorref_to_argb(pill_bg, 255),
+        colorref_to_argb(pill_brd, 255),
+        1.0,
+    );
     if busy {
         let active_dot = ((anim_tick / 3) % 3) as usize;
         for di in 0..3usize {
-            let dx = 34 + (di as i32) * 7;
-            let dot_clr = if di == active_dot {
-                CLR_WHITE
-            } else {
-                lighten(accent, 45)
-            };
-            fill_rect_color(
-                hdc,
-                &RECT { left: s(dx), top: s(566), right: s(dx + 4), bottom: s(570) },
-                dot_clr,
-            );
+            let cx = s(37 + (di as i32) * 8) as f32;
+            let cy = s(572) as f32;
+            let dc = if di == active_dot { CLR_WHITE } else { dot_clr };
+            draw_aa_circle(hdc, cx, cy, (s(2) as f32).max(2.0), colorref_to_argb(dc, 255));
         }
         draw_text_in(
             hdc,
-            &RECT { left: s(56), top: s(558), right: s(134), bottom: s(578) },
+            &RECT { left: s(60), top: s(562), right: s(134), bottom: s(582) },
             pill_text,
             font_badge,
             pill_fg,
             DT_CENTER,
         );
     } else {
-        draw_text_in(hdc, &pill_rc, pill_text, font_badge, pill_fg, DT_CENTER);
+        let dot_r = (s(3) as f32).max(2.5);
+        draw_aa_circle(hdc, s(38) as f32, s(572) as f32, dot_r, colorref_to_argb(dot_clr, 255));
+        draw_text_in(
+            hdc,
+            &RECT { left: s(48), top: s(562), right: s(134), bottom: s(582) },
+            pill_text,
+            font_badge,
+            pill_fg,
+            DT_CENTER,
+        );
     }
 
     // Section title
-    let title_rc = RECT {
-        left: s(148),
-        top: s(554),
-        right: s(320),
-        bottom: s(582),
-    };
     draw_text_in(
         hdc,
-        &title_rc,
-        if is_pl {
-            "AKTYWNE OPERACJE"
-        } else {
-            "ACTIVE OPERATIONS"
-        },
+        &RECT { left: s(152), top: s(558), right: s(340), bottom: s(586) },
+        if is_pl { "AKTYWNE OPERACJE" } else { "ACTIVE OPERATIONS" },
         font_title,
         CLR_WHITE,
         DT_LEFT,
     );
 
-    // Live elapsed timer pill while busy (proves UI is alive even during external tools)
+    // Live elapsed timer pill while busy
     if busy {
         if let Some(secs) = elapsed_secs {
             let t_rc = RECT {
-                left: s(326),
-                top: s(558),
-                right: s(404),
-                bottom: s(578),
+                left: s(336),
+                top: s(562),
+                right: s(412),
+                bottom: s(582),
             };
-            draw_rounded_box(hdc, &t_rc, s(6), CLR_TERM_BG, CLR_DOCK_BORDER, 1);
+            draw_aa_rounded_box(
+                hdc,
+                &t_rc,
+                s(10) as f32,
+                colorref_to_argb(CLR_TERM_BG, 255),
+                colorref_to_argb(CLR_DOCK_BORDER, 255),
+                1.0,
+            );
             let txt = format!("⏱ {:02}:{:02}", secs / 60, secs % 60);
             draw_text_in(hdc, &t_rc, &txt, font_badge, CLR_DOCK_METRICS, DT_CENTER);
         }
     }
 
-    // Recessed terminal log frame (ID_EDIT_LOG sits cleanly inside without 3D edge)
+    // Status & live metrics painted directly on offscreen buffer (ZERO white child-window boxes!)
+    draw_text_in(
+        hdc,
+        &RECT { left: s(28), top: s(595), right: s(700), bottom: s(617) },
+        status_text,
+        font_bold,
+        status_clr,
+        DT_LEFT | 0x8000,
+    );
+    if !metrics_text.is_empty() {
+        draw_text_in(
+            hdc,
+            &RECT { left: s(708), top: s(595), right: s(992), bottom: s(617) },
+            metrics_text,
+            font_mono,
+            CLR_DOCK_METRICS,
+            DT_RIGHT,
+        );
+    }
+
+    // Deep recessed terminal well around ID_EDIT_LOG
     let term_rc = RECT {
         left: s(26),
-        top: s(644),
+        top: s(646),
         right: s(994),
-        bottom: s(734),
+        bottom: s(738),
     };
-    draw_rounded_box(hdc, &term_rc, s(6), CLR_TERM_BG, CLR_DOCK_BORDER, 1);
+    draw_aa_rounded_box(
+        hdc,
+        &term_rc,
+        s(6) as f32,
+        colorref_to_argb(CLR_TERM_BG, 255),
+        colorref_to_argb(rgb(36, 49, 71), 255),
+        1.0,
+    );
 }
 
 pub fn draw_owner_button(
@@ -635,12 +1027,15 @@ pub fn draw_owner_button(
     rc: &RECT,
     text: &str,
     font: HFONT,
+    parent_bg: COLORREF,
     bg: COLORREF,
     border: COLORREF,
     fg: COLORREF,
     pressed: bool,
     disabled: bool,
 ) {
+    // Always paint exact parent surface behind rc before AA rounded rect (zero white corners!)
+    fill_rect_color(hdc, rc, parent_bg);
     let fill = if disabled {
         CLR_DISABLED_BG
     } else if pressed {
@@ -650,8 +1045,15 @@ pub fn draw_owner_button(
     };
     let brd = if disabled { CLR_BORDER } else { border };
     let txt = if disabled { CLR_DISABLED_TXT } else { fg };
-    let rad = scale_px(dpi, 6);
-    draw_rounded_box(hdc, rc, rad, fill, brd, 1);
+    let rad = scale_px(dpi, 6) as f32;
+    draw_aa_rounded_box(
+        hdc,
+        rc,
+        rad,
+        colorref_to_argb(fill, 255),
+        colorref_to_argb(brd, 255),
+        1.0,
+    );
     draw_text_in(hdc, rc, text, font, txt, DT_CENTER);
 }
 
@@ -666,6 +1068,8 @@ pub fn draw_nav_tab(
     active: bool,
     pressed: bool,
 ) {
+    // Paint canvas behind rounded corners so no white dots bleed out
+    fill_rect_color(hdc, rc, CLR_CANVAS);
     let bg = if active {
         CLR_CARD_BG
     } else if pressed {
@@ -674,32 +1078,32 @@ pub fn draw_nav_tab(
         rgb(226, 232, 240)
     };
     let border = if active { CLR_BORDER } else { rgb(203, 213, 225) };
-    let rad = scale_px(dpi, 6);
-    draw_rounded_box(hdc, rc, rad, bg, border, 1);
+    let rad = scale_px(dpi, 6) as f32;
+    draw_aa_rounded_box(
+        hdc,
+        rc,
+        rad,
+        colorref_to_argb(bg, 255),
+        colorref_to_argb(border, 255),
+        1.0,
+    );
 
     if active {
-        // Bottom connector covering border so active tab visually sits above canvas
-        let bar_h = scale_px(dpi, 3);
+        let bar_h = scale_px(dpi, 3).max(2);
         let top_bar = RECT {
-            left: rc.left + scale_px(dpi, 2),
+            left: rc.left + scale_px(dpi, 4),
             top: rc.top + 1,
-            right: rc.right - scale_px(dpi, 2),
+            right: rc.right - scale_px(dpi, 4),
             bottom: rc.top + 1 + bar_h,
         };
-        fill_rect_color(hdc, &top_bar, accent);
-    } else {
-        // Subtle 1px color dot/hint along bottom edge
-        unsafe {
-            let br = CreateSolidBrush(rgb(203, 213, 225));
-            let pen = CreatePen(PS_SOLID, 1, rgb(203, 213, 225));
-            let ob = SelectObject(hdc, br);
-            let op = SelectObject(hdc, pen);
-            Rectangle(hdc, rc.left, rc.bottom - 1, rc.right, rc.bottom);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(br);
-            DeleteObject(pen);
-        }
+        draw_aa_rounded_box(
+            hdc,
+            &top_bar,
+            (bar_h as f32) * 0.5,
+            colorref_to_argb(accent, 255),
+            0,
+            0.0,
+        );
     }
 
     draw_text_in(
@@ -723,7 +1127,8 @@ pub fn draw_diag_subtab(
     active: bool,
     pressed: bool,
 ) {
-    let rad = scale_px(dpi, 6);
+    fill_rect_color(hdc, rc, CLR_CANVAS);
+    let rad = scale_px(dpi, 6) as f32;
     let (bg, brd, fg) = if active {
         (accent, accent, CLR_WHITE)
     } else if pressed {
@@ -731,7 +1136,14 @@ pub fn draw_diag_subtab(
     } else {
         (CLR_CARD_BG, CLR_BORDER, CLR_TEXT_MUTED)
     };
-    draw_rounded_box(hdc, rc, rad, bg, brd, 1);
+    draw_aa_rounded_box(
+        hdc,
+        rc,
+        rad,
+        colorref_to_argb(bg, 255),
+        colorref_to_argb(brd, 255),
+        1.0,
+    );
     draw_text_in(
         hdc,
         rc,
@@ -745,83 +1157,105 @@ pub fn draw_diag_subtab(
 pub fn draw_target_drive_frame(
     hdc: HDC,
     dpi: u32,
+    accent: COLORREF,
+    has_disk: bool,
     is_pl: bool,
     font_badge: HFONT,
     font_bold: HFONT,
     font_sub: HFONT,
 ) {
     let s = |v: i32| scale_px(dpi, v);
-    let border_clr = rgb(3, 105, 161); // Sky-700 high-visibility target frame
-    let fill_clr = rgb(240, 249, 255); // Sky-50 subtle tint
-    let badge_bg = rgb(2, 132, 199);   // Sky-600
+    let frame_border = if has_disk { accent } else { rgb(148, 163, 184) };
+    let badge_bg = if has_disk { accent } else { rgb(100, 116, 139) };
+
+    // Soft subtle drop shadow under the Target Drive card
+    let shadow_rc = RECT {
+        left: s(14),
+        top: s(64),
+        right: s(1006),
+        bottom: s(121),
+    };
+    draw_aa_rounded_box(hdc, &shadow_rc, s(8) as f32, colorref_to_argb(rgb(15, 23, 42), 16), 0, 0.0);
+
+    // Clean white card with refined 1.5px accent border (no baby-blue tint, no jagged sliver!)
     let box_rc = RECT {
         left: s(14),
-        top: s(56),
+        top: s(62),
         right: s(1006),
-        bottom: s(114),
+        bottom: s(118),
     };
-    // Distinct 2px framed target box around the selected drive
-    draw_rounded_box(hdc, &box_rc, s(8), fill_clr, border_clr, s(2).max(2));
-
-    // Left accent edge bar inside frame
-    fill_rect_color(
+    let rad = s(8) as f32;
+    draw_aa_rounded_box(
         hdc,
-        &RECT { left: box_rc.left + s(2), top: box_rc.top + s(6), right: box_rc.left + s(6), bottom: box_rc.bottom - s(6) },
-        badge_bg,
+        &box_rc,
+        rad,
+        colorref_to_argb(CLR_CARD_BG, 255),
+        colorref_to_argb(frame_border, 255),
+        1.5,
     );
 
-    // Top-left prominent badge + explicit destination caption
-    let badge_rc = RECT {
-        left: s(26),
-        top: s(61),
-        right: s(126),
-        bottom: s(77),
+    // Integrated top header strip matching step cards (#F8FAFC + 1px divider)
+    let hdr_rc = RECT {
+        left: box_rc.left + s(2),
+        top: box_rc.top + s(2),
+        right: box_rc.right - s(2),
+        bottom: s(82),
     };
-    draw_rounded_box(hdc, &badge_rc, s(4), badge_bg, badge_bg, 1);
+    draw_aa_top_rounded_fill(hdc, &hdr_rc, (rad - 1.5).max(2.0), colorref_to_argb(CLR_CARD_HDR, 255));
+    fill_rect_color(
+        hdc,
+        &RECT { left: hdr_rc.left, top: hdr_rc.bottom, right: hdr_rc.right, bottom: hdr_rc.bottom + 1 },
+        CLR_DIVIDER,
+    );
+
+    // Compact crisp badge
+    let badge_w = if is_pl { 44 } else { 58 };
+    let badge_rc = RECT {
+        left: s(24),
+        top: s(65),
+        right: s(24 + badge_w),
+        bottom: s(80),
+    };
+    draw_aa_rounded_box(hdc, &badge_rc, s(4) as f32, colorref_to_argb(badge_bg, 255), 0, 0.0);
     draw_text_in(
         hdc,
         &badge_rc,
-        if is_pl { "CEL ZAPISU" } else { "TARGET DRIVE" },
+        if is_pl { "CEL" } else { "TARGET" },
         font_badge,
         CLR_WHITE,
         DT_CENTER,
     );
 
-    let lbl_rc = RECT {
-        left: s(134),
-        top: s(60),
-        right: s(700),
-        bottom: s(78),
-    };
+    // Concise bold title + subtle muted clarification
+    let title_x = 24 + badge_w + 8;
     draw_text_in(
         hdc,
-        &lbl_rc,
-        if is_pl {
-            "Dysk docelowy — ten nośnik jest celem operacji zapisu i formatowania"
-        } else {
-            "Destination drive — all write and format operations target this device"
-        },
+        &RECT { left: s(title_x), top: s(63), right: s(title_x + 110), bottom: s(82) },
+        if is_pl { "Dysk docelowy" } else { "Target drive" },
         font_bold,
-        rgb(12, 74, 110),
+        CLR_TEXT,
+        DT_LEFT,
+    );
+    let sub_x = title_x + if is_pl { 104 } else { 86 };
+    draw_text_in(
+        hdc,
+        &RECT { left: s(sub_x), top: s(63), right: s(780), bottom: s(82) },
+        if is_pl {
+            "·  Wszystkie operacje zapisu trafią na wybrany nośnik"
+        } else {
+            "·  All write operations target this selected device"
+        },
+        font_sub,
+        CLR_TEXT_MUTED,
         DT_LEFT,
     );
 
-    let hint_rc = RECT {
-        left: s(706),
-        top: s(60),
-        right: s(994),
-        bottom: s(78),
-    };
     draw_text_in(
         hdc,
-        &hint_rc,
-        if is_pl {
-            "Sprawdź przed startem"
-        } else {
-            "Verify before flashing"
-        },
+        &RECT { left: s(790), top: s(63), right: s(992), bottom: s(82) },
+        if is_pl { "Sprawdź przed zapisem" } else { "Verify before writing" },
         font_sub,
-        rgb(3, 105, 161),
+        CLR_TEXT_MUTED,
         DT_RIGHT,
     );
 }
@@ -842,7 +1276,7 @@ pub fn draw_smart_dashboard(
     let s = |v: i32| scale_px(dpi, v);
 
     let Some(r) = report else {
-        let empty_rc = RECT { left: s(28), top: s(274), right: s(992), bottom: s(514) };
+        let empty_rc = RECT { left: s(28), top: s(278), right: s(992), bottom: s(518) };
         draw_rounded_box(hdc, &empty_rc, s(8), CLR_CARD_HDR, CLR_BORDER, 1);
         draw_text_in(
             hdc,
@@ -855,9 +1289,9 @@ pub fn draw_smart_dashboard(
         return;
     };
 
-    // ── Top Row: 3 clean visual cards (y = 272..362) ──
-    let top_y = 272;
-    let top_b = 362;
+    // ── Top Row: 3 clean visual cards (y = 276..366) ──
+    let top_y = 276;
+    let top_b = 366;
 
     // 1. Health card (x = 28..234)
     let (h_bg, h_brd, h_txt, h_bar, h_pill) = match r.health {
@@ -1020,9 +1454,9 @@ pub fn draw_smart_dashboard(
         px += tw + 5;
     }
 
-    // ── Bottom Area: Structured, zero-duplication telemetry grid (y = 370..518) ──
-    let bot_y = 370;
-    let bot_b = 518;
+    // ── Bottom Area: Structured, zero-duplication telemetry grid (y = 374..522) ──
+    let bot_y = 374;
+    let bot_b = 522;
 
     let status_clr = |st: &str| -> (COLORREF, COLORREF, &'static str) {
         match st {
@@ -1062,8 +1496,13 @@ pub fn draw_smart_dashboard(
 
         let draw_panel = |x1: i32, x2: i32, title: &str, ids: &[&str]| {
             draw_rounded_box(hdc, &RECT { left: s(x1), top: s(bot_y), right: s(x2), bottom: s(bot_b) }, s(8), CLR_CARD_BG, CLR_BORDER, 1);
-            // Header strip
-            fill_rect_color(hdc, &RECT { left: s(x1) + 1, top: s(bot_y) + 1, right: s(x2) - 1, bottom: s(bot_y + 22) }, CLR_CARD_HDR);
+            // Smooth anti-aliased top header strip
+            draw_aa_top_rounded_fill(
+                hdc,
+                &RECT { left: s(x1) + 1, top: s(bot_y) + 1, right: s(x2) - 1, bottom: s(bot_y + 22) },
+                s(7) as f32,
+                colorref_to_argb(CLR_CARD_HDR, 255),
+            );
             fill_rect_color(hdc, &RECT { left: s(x1) + 1, top: s(bot_y + 22), right: s(x2) - 1, bottom: s(bot_y + 23) }, CLR_DIVIDER);
             draw_text_in(hdc, &RECT { left: s(x1 + 12), top: s(bot_y + 2), right: s(x2 - 12), bottom: s(bot_y + 21) }, title, font_badge, CLR_TEXT_MUTED, DT_LEFT);
 
@@ -1075,8 +1514,8 @@ pub fn draw_smart_dashboard(
                         fill_rect_color(hdc, &RECT { left: s(x1) + 1, top: s(ry), right: s(x2) - 1, bottom: s(ry + row_h) }, rgb(248, 250, 252));
                     }
                     let (dot_c, txt_c, st_lbl) = status_clr(a.status);
-                    // Small status indicator dot
-                    fill_rect_color(hdc, &RECT { left: s(x1 + 12), top: s(ry + 6), right: s(x1 + 18), bottom: s(ry + 12) }, dot_c);
+                    // Smooth anti-aliased status dot
+                    draw_aa_circle(hdc, s(x1 + 15) as f32, s(ry + 9) as f32, (s(3) as f32).max(2.5), colorref_to_argb(dot_c, 255));
                     draw_text_in(hdc, &RECT { left: s(x1 + 24), top: s(ry), right: s(x2 - 196), bottom: s(ry + row_h) }, &a.name, font_sub, CLR_TEXT, DT_LEFT | 0x8000);
                     draw_text_in(hdc, &RECT { left: s(x2 - 194), top: s(ry), right: s(x2 - 60), bottom: s(ry + row_h) }, &a.raw_value, font_mono, CLR_TEXT, DT_RIGHT);
                     draw_text_in(hdc, &RECT { left: s(x2 - 54), top: s(ry), right: s(x2 - 10), bottom: s(ry + row_h) }, st_lbl, font_badge, txt_c, DT_RIGHT);
@@ -1140,9 +1579,9 @@ pub fn draw_diskmark_bars(
     let s = |v: i32| scale_px(dpi, v);
     let panel_rc = RECT {
         left: s(28),
-        top: s(300),
+        top: s(304),
         right: s(992),
-        bottom: s(468),
+        bottom: s(472),
     };
     let bg_dark = rgb(15, 23, 42); // #0F172A
     let brd_dark = rgb(51, 65, 85); // #334155
@@ -1151,8 +1590,8 @@ pub fn draw_diskmark_bars(
     let plot_left = 150i32;
     let plot_right = 978i32;
     let plot_w = (plot_right - plot_left) as f64;
-    let plot_top = 327i32;
-    let plot_bottom = 451i32;
+    let plot_top = 331i32;
+    let plot_bottom = 455i32;
 
     // Determine peak measured throughput & axis maximum (auto-expand for PCIe Gen5)
     let mut peak_mb = 0.0f64;
@@ -1223,10 +1662,10 @@ pub fn draw_diskmark_bars(
     let clr_write_hi = rgb(252, 211, 77);
     let clr_write_txt = rgb(253, 230, 138);
 
-    fill_rect_color(hdc, &RECT { left: s(38), top: s(308), right: s(47), bottom: s(317) }, clr_read);
-    draw_text_in(hdc, &RECT { left: s(51), top: s(304), right: s(102), bottom: s(322) }, if is_pl { "ODCZYT" } else { "READ" }, font_badge, clr_read_hi, DT_LEFT);
-    fill_rect_color(hdc, &RECT { left: s(96), top: s(308), right: s(105), bottom: s(317) }, clr_write);
-    draw_text_in(hdc, &RECT { left: s(109), top: s(304), right: s(148), bottom: s(322) }, if is_pl { "ZAPIS" } else { "WRITE" }, font_badge, clr_write_hi, DT_LEFT);
+    fill_rect_color(hdc, &RECT { left: s(38), top: s(312), right: s(47), bottom: s(321) }, clr_read);
+    draw_text_in(hdc, &RECT { left: s(51), top: s(308), right: s(102), bottom: s(326) }, if is_pl { "ODCZYT" } else { "READ" }, font_badge, clr_read_hi, DT_LEFT);
+    fill_rect_color(hdc, &RECT { left: s(96), top: s(312), right: s(105), bottom: s(321) }, clr_write);
+    draw_text_in(hdc, &RECT { left: s(109), top: s(308), right: s(148), bottom: s(326) }, if is_pl { "ZAPIS" } else { "WRITE" }, font_badge, clr_write_hi, DT_LEFT);
 
     // Helper for crisp HiDPI dashed vertical lines (avoids Win32 1px-only PS_DASH limitation)
     let draw_dashed_vline = |x_log: i32, y_start: i32, y_end: i32, clr: COLORREF| {
@@ -1263,7 +1702,7 @@ pub fn draw_diskmark_bars(
     for i in 0..4 {
         let (pl, pr) = pills[i];
         let m = &markers[i];
-        let prc = RECT { left: s(pl), top: s(304), right: s(pr), bottom: s(321) };
+        let prc = RECT { left: s(pl), top: s(308), right: s(pr), bottom: s(325) };
         draw_rounded_box(hdc, &prc, s(4), m.pill_bg, m.line_clr, 1);
         draw_text_in(hdc, &prc, m.label, font_badge, m.line_clr, DT_CENTER);
 
@@ -1272,10 +1711,10 @@ pub fn draw_diskmark_bars(
         if xs[i] < pl || xs[i] > pr {
             let lx = cx.min(xs[i]);
             let rx = cx.max(xs[i]);
-            fill_rect_color(hdc, &RECT { left: s(cx), top: s(321), right: s(cx) + s(1).max(1), bottom: s(324) }, m.line_clr);
-            fill_rect_color(hdc, &RECT { left: s(lx), top: s(324), right: s(rx) + s(1).max(1), bottom: s(324) + s(1).max(1) }, m.line_clr);
+            fill_rect_color(hdc, &RECT { left: s(cx), top: s(325), right: s(cx) + s(1).max(1), bottom: s(328) }, m.line_clr);
+            fill_rect_color(hdc, &RECT { left: s(lx), top: s(328), right: s(rx) + s(1).max(1), bottom: s(328) + s(1).max(1) }, m.line_clr);
         } else {
-            fill_rect_color(hdc, &RECT { left: s(xs[i]), top: s(321), right: s(xs[i]) + s(1).max(1), bottom: s(326) }, m.line_clr);
+            fill_rect_color(hdc, &RECT { left: s(xs[i]), top: s(325), right: s(xs[i]) + s(1).max(1), bottom: s(330) }, m.line_clr);
         }
         draw_dashed_vline(xs[i], plot_top, plot_bottom, darken(m.line_clr, 0.58));
     }
@@ -1351,7 +1790,7 @@ pub fn draw_diskmark_bars(
     if let Some(rep) = report {
         let count = rep.rows.len().clamp(1, 4);
         let (row_step, bar_h, gap) = if count <= 2 { (58i32, 21i32, 3i32) } else { (31i32, 13i32, 2i32) };
-        let start_y = if count <= 2 { 334i32 } else { 329i32 };
+        let start_y = if count <= 2 { 338i32 } else { 333i32 };
         let any_data = rep.rows.iter().any(|r| r.read.is_some() || r.write.is_some()) || rep.active_step.is_some();
 
         for (i, row) in rep.rows.iter().take(4).enumerate() {
@@ -1403,7 +1842,7 @@ pub fn draw_diskmark_bars(
         }
 
         if busy && !any_data {
-            let banner = RECT { left: s(340), top: s(373), right: s(788), bottom: s(405) };
+            let banner = RECT { left: s(340), top: s(377), right: s(788), bottom: s(409) };
             draw_rounded_box(hdc, &banner, s(6), rgb(15, 23, 42), clr_read, 1);
             let sw = s(90);
             let bw = banner.right - banner.left - 4;
@@ -1430,7 +1869,7 @@ pub fn draw_diskmark_bars(
         // Empty state still displays full labeled tracks & HDD/SSD/NVMe reference grid
         let defaults = ["SEQ1M Q8T1", "SEQ1M Q1T1", "RND4K Q32T16", "RND4K Q1T1"];
         for (i, name) in defaults.iter().enumerate() {
-            let ry = 329 + (i as i32) * 31;
+            let ry = 333 + (i as i32) * 31;
             if i > 0 {
                 fill_rect_color(
                     hdc,
@@ -1449,7 +1888,7 @@ pub fn draw_diskmark_bars(
         }
         draw_rounded_box(
             hdc,
-            &RECT { left: s(350), top: s(373), right: s(778), bottom: s(405) },
+            &RECT { left: s(350), top: s(377), right: s(778), bottom: s(409) },
             s(6),
             rgb(15, 23, 42),
             rgb(51, 65, 85),
@@ -1457,7 +1896,7 @@ pub fn draw_diskmark_bars(
         );
         draw_text_in(
             hdc,
-            &RECT { left: s(356), top: s(374), right: s(772), bottom: s(404) },
+            &RECT { left: s(356), top: s(378), right: s(772), bottom: s(408) },
             if is_pl {
                 "Uruchom „▶ Start Benchmark”, aby porównać dysk z progami HDD / SSD / NVMe"
             } else {
@@ -1472,7 +1911,7 @@ pub fn draw_diskmark_bars(
     // Footer bar: scale info left + disk tier classification right
     draw_text_in(
         hdc,
-        &RECT { left: s(38), top: s(452), right: s(310), bottom: s(466) },
+        &RECT { left: s(38), top: s(456), right: s(310), bottom: s(470) },
         if is_pl {
             "0 MB/s  ·  Skala nieliniowa (x^0.45)"
         } else {
@@ -1511,7 +1950,7 @@ pub fn draw_diskmark_bars(
         };
         draw_text_in(
             hdc,
-            &RECT { left: s(320), top: s(452), right: s(plot_right), bottom: s(466) },
+            &RECT { left: s(320), top: s(456), right: s(plot_right), bottom: s(470) },
             &summary,
             font_badge,
             rgb(226, 232, 240),

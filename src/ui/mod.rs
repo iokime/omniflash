@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, UpdateWindow, DT_LEFT, HBRUSH, HFONT, OPAQUE, PAINTSTRUCT, SRCCOPY,
+    SetTextColor, UpdateWindow, HBRUSH, HFONT, OPAQUE, PAINTSTRUCT, SRCCOPY,
     TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -81,12 +81,12 @@ use crate::core::ventoy::{
 use crate::i18n::{t, Lang};
 use crate::payloads::{ventoy_version, APP_VERSION};
 use theme::{
-    draw_diag_subtab, draw_diskmark_bars, draw_nav_tab, draw_operations_dock, draw_owner_button,
-    draw_progress_bar, draw_smart_dashboard, draw_step_card, draw_target_drive_frame,
-    draw_text_in, fill_rect_color, lighten, rgb, scale_px, ProgressVisual, CLR_CANVAS,
-    CLR_CARD_BG, CLR_DOCK_BG, CLR_DOCK_METRICS, CLR_ERROR, CLR_HEADER_BG, CLR_HEADER_MUTED,
-    CLR_SUCCESS, CLR_TERM_BG, CLR_TERM_TEXT, CLR_TEXT, CLR_TEXT_MUTED, CLR_WARNING, CLR_WHITE,
-    TAB_ACCENTS,
+    draw_app_header, draw_diag_subtab, draw_diskmark_bars, draw_header_pill_button, draw_nav_tab,
+    draw_operations_dock, draw_owner_button, draw_progress_bar, draw_smart_dashboard,
+    draw_step_card, draw_target_drive_frame, fill_rect_color, lighten, rgb,
+    scale_px, ProgressVisual, CLR_BORDER, CLR_CANVAS, CLR_CARD_BG, CLR_CARD_HDR, CLR_DOCK_BG,
+    CLR_DOCK_HDR, CLR_ERROR, CLR_HEADER_BG, CLR_SUCCESS, CLR_TERM_BG, CLR_TERM_TEXT, CLR_TEXT,
+    CLR_TEXT_MUTED, CLR_WARNING, CLR_WHITE, TAB_ACCENTS,
 };
 
 // Control style constants (typed u32 to avoid windows-sys 0.59 i32/u32 mismatches)
@@ -110,14 +110,14 @@ const LBN_DBLCLK: u16 = 2;
 const CBN_SELCHANGE: u16 = 1;
 const EN_CHANGE: u16 = 0x0300;
 
-const TOP_SHIFT: i32 = 16;
+const TOP_SHIFT: i32 = 20;
 const CLIENT_W: i32 = 1020;
-const CLIENT_H: i32 = 754;
-const DOCK_ZONE_Y: i32 = 540;
+const CLIENT_H: i32 = 758;
+const DOCK_ZONE_Y: i32 = 544;
 const PROG_X: i32 = 26;
-const PROG_Y: i32 = 618;
+const PROG_Y: i32 = 622;
 const PROG_W: i32 = 968;
-const PROG_H: i32 = 20;
+const PROG_H: i32 = 16;
 
 // Global & Header control IDs
 const ID_COMBO_DISK: isize = 100;
@@ -137,9 +137,7 @@ const ID_NAV_TAB_5: isize = 115;
 const ID_BTN_CANCEL: isize = 121;
 const ID_BTN_COPY_LOG: isize = 122;
 const ID_EDIT_LOG: isize = 123;
-const ID_LBL_STATUS: isize = 124;
 const ID_BTN_CLEAR_LOG: isize = 125;
-const ID_LBL_METRICS: isize = 126;
 
 // Tab 0: Etcher (Image -> USB)
 const ID_ETCHER_SRC: isize = 200;
@@ -313,9 +311,12 @@ struct AppState {
     font_badge: HFONT,
     font_mono: HFONT,
     font_sub: HFONT,
+    header_brush: HBRUSH,
+    canvas_brush: HBRUSH,
     hwbar_brush: HBRUSH,
     card_brush: HBRUSH,
     dock_brush: HBRUSH,
+    dock_hdr_brush: HBRUSH,
     term_brush: HBRUSH,
     disks: Vec<DiskInfo>,
     ventoy_images: Vec<VentoyIsoEntry>,
@@ -334,6 +335,8 @@ struct AppState {
     busy: bool,
     job_started_at: Option<std::time::Instant>,
     progress_visual: ProgressVisual,
+    status_text: String,
+    metrics_text: String,
     anim_tick: u32,
     log_lines: Vec<String>,
     // Reactive state
@@ -347,8 +350,6 @@ struct AppState {
     // Key HWNDs
     combo_disk: HWND,
     chk_usb_hdd: HWND,
-    lbl_status: HWND,
-    lbl_metrics: HWND,
     edit_log: HWND,
 }
 
@@ -533,6 +534,26 @@ fn invalidate_progress(state: &AppState) {
     unsafe { InvalidateRect(state.hwnd, &prc, 0) };
 }
 
+fn invalidate_dock_status(state: &AppState) {
+    let src = RECT {
+        left: s(state.dpi, 20),
+        top: s(state.dpi, 592),
+        right: s(state.dpi, 1000),
+        bottom: s(state.dpi, 620),
+    };
+    unsafe { InvalidateRect(state.hwnd, &src, 0) };
+}
+
+fn set_dock_status(state: &mut AppState, text: &str) {
+    state.status_text = text.to_string();
+    invalidate_dock_status(state);
+}
+
+fn set_dock_metrics(state: &mut AppState, text: &str) {
+    state.metrics_text = text.to_string();
+    invalidate_dock_status(state);
+}
+
 fn invalidate_dock(state: &AppState) {
     let drc = RECT {
         left: 0,
@@ -543,8 +564,6 @@ fn invalidate_dock(state: &AppState) {
     unsafe {
         InvalidateRect(state.hwnd, &drc, 0);
         InvalidateRect(dlg(state.hwnd, ID_BTN_CANCEL), null(), 0);
-        InvalidateRect(state.lbl_status, null(), 1);
-        InvalidateRect(state.lbl_metrics, null(), 1);
     }
 }
 
@@ -554,7 +573,7 @@ fn invalidate_busy_animation(state: &AppState) {
         left: 0,
         top: s(state.dpi, DOCK_ZONE_Y),
         right: s(state.dpi, 736),
-        bottom: s(state.dpi, 586),
+        bottom: s(state.dpi, 590),
     };
     let prog_rc = RECT {
         left: s(state.dpi, PROG_X),
@@ -568,9 +587,9 @@ fn invalidate_busy_animation(state: &AppState) {
         if state.active_tab == 5 && state.diag_subtab == 1 {
             let graph_rc = RECT {
                 left: s(state.dpi, 28),
-                top: s(state.dpi, 300),
+                top: s(state.dpi, 304),
                 right: s(state.dpi, 992),
-                bottom: s(state.dpi, 468),
+                bottom: s(state.dpi, 472),
             };
             InvalidateRect(state.hwnd, &graph_rc, 0);
         }
@@ -1050,15 +1069,15 @@ fn confirm_destructive(state: &mut AppState, disk: &DiskInfo, op_name: &str) -> 
     ) == IDYES;
     if !ok && !state.busy {
         state.progress_visual = ProgressVisual::Idle;
-        set_text(
-            state.lbl_status,
+        set_dock_status(
+            state,
             t(
                 state.lang,
                 "Pominięto — anulowano potwierdzenie zapisu.",
                 "Skipped — write confirmation declined.",
             ),
         );
-        set_text(state.lbl_metrics, "");
+        set_dock_metrics(state, "");
         invalidate_dock(state);
     }
     ok
@@ -1090,8 +1109,8 @@ where
     } else {
         ProgressVisual::Determinate(0)
     };
-    set_text(state.lbl_status, label);
-    set_text(state.lbl_metrics, "");
+    set_dock_status(state, label);
+    set_dock_metrics(state, "");
     append_log(state, label);
     invalidate_dock(state);
     let tx = state.worker_tx.clone();
@@ -1169,9 +1188,12 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
     let font_badge = make_font(8, 700, "Segoe UI");
     let font_sub = make_font(8, 400, "Segoe UI");
     let font_mono = make_font(9, 400, "Consolas");
-    let hwbar_brush = unsafe { CreateSolidBrush(rgb(240, 249, 255)) };
+    let header_brush = unsafe { CreateSolidBrush(CLR_HEADER_BG) };
+    let canvas_brush = unsafe { CreateSolidBrush(CLR_CANVAS) };
+    let hwbar_brush = unsafe { CreateSolidBrush(CLR_CARD_BG) };
     let card_brush = unsafe { CreateSolidBrush(CLR_CARD_BG) };
     let dock_brush = unsafe { CreateSolidBrush(CLR_DOCK_BG) };
+    let dock_hdr_brush = unsafe { CreateSolidBrush(CLR_DOCK_HDR) };
     let term_brush = unsafe { CreateSolidBrush(CLR_TERM_BG) };
 
     // Wrapper shifting every Y coordinate below the top header bar by TOP_SHIFT
@@ -1179,20 +1201,20 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         mk_ctrl(hwnd, class, text, style, ex_style, x, y + TOP_SHIFT, w, h, id, font, dpi)
     };
 
-    // Header pills (owner-drawn — stay in y=0..50 header)
+    // Header pills (owner-drawn inside y=0..54 header)
     mk_ctrl(
         hwnd,
         "BUTTON",
         if is_admin {
-            "ADMIN ✓"
+            "ADMIN"
         } else {
             t(lang, "Podnieś UAC", "Elevate UAC")
         },
         BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE,
         0,
-        826,
-        11,
-        116,
+        804,
+        13,
+        122,
         28,
         ID_BTN_UAC,
         font_bold,
@@ -1204,20 +1226,20 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         lang.code(),
         BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE,
         0,
-        948,
-        11,
-        58,
+        934,
+        13,
+        72,
         28,
         ID_BTN_LANG,
         font_bold,
         dpi,
     );
 
-    // Framed target drive bar controls (inside box x=14..1006, y=56..114)
-    let combo_disk = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_VISIBLE, 0, 26, 81, 668, 260, ID_COMBO_DISK, font_ui, dpi);
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Odśwież", "Refresh"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 702, 81, 76, 26, ID_BTN_REFRESH, font_ui, dpi);
-    let chk_usb_hdd = mk_ctrl(hwnd, "BUTTON", t(lang, "Dyski zewnętrzne", "External disks"), BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE, 0, 786, 83, 132, 22, ID_CHK_USB_HDD, font_ui, dpi);
-    mk_ctrl(hwnd, "BUTTON", t(lang, "Wysuń", "Eject"), BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE, 0, 926, 81, 68, 26, ID_BTN_EJECT, font_ui, dpi);
+    // Framed target drive card controls (inside white card x=14..1006, y=62..118)
+    let combo_disk = mk_ctrl(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_VISIBLE, 0, 24, 87, 640, 260, ID_COMBO_DISK, font_ui, dpi);
+    mk_ctrl(hwnd, "BUTTON", t(lang, "Odśwież", "Refresh"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 672, 87, 84, 25, ID_BTN_REFRESH, font_ui, dpi);
+    let chk_usb_hdd = mk_ctrl(hwnd, "BUTTON", t(lang, "Dyski zewnętrzne", "External disks"), BS_AUTOCHECKBOX | WS_TABSTOP | WS_VISIBLE, 0, 766, 89, 136, 22, ID_CHK_USB_HDD, font_ui, dpi);
+    mk_ctrl(hwnd, "BUTTON", t(lang, "Wysuń", "Eject"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 910, 87, 84, 25, ID_BTN_EJECT, font_ui, dpi);
 
     // 6 owner-drawn navigation tabs spanning x=14..1006
     for i in 0..6 {
@@ -1235,35 +1257,10 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         );
     }
 
-    // Bottom Execution Dock controls
+    // Bottom Execution Dock controls (status & metrics painted directly on offscreen buffer!)
     mks("BUTTON", t(lang, "■ Anuluj", "■ Cancel"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 740, 539, 86, 26, ID_BTN_CANCEL, font_bold);
     mks("BUTTON", t(lang, "Kopiuj log", "Copy log"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 832, 539, 90, 26, ID_BTN_COPY_LOG, font_ui);
     mks("BUTTON", t(lang, "Wyczyść", "Clear"), BS_OWNERDRAW | WS_TABSTOP | WS_VISIBLE, 0, 928, 539, 66, 26, ID_BTN_CLEAR_LOG, font_ui);
-
-    let lbl_status = mks(
-        "STATIC",
-        t(lang, "Gotowy", "Ready"),
-        WS_VISIBLE,
-        0,
-        26,
-        576,
-        680,
-        22,
-        ID_LBL_STATUS,
-        font_bold,
-    );
-    let lbl_metrics = mks(
-        "STATIC",
-        "",
-        WS_VISIBLE | 0x0002, // SS_RIGHT
-        0,
-        714,
-        576,
-        280,
-        22,
-        ID_LBL_METRICS,
-        font_mono,
-    );
 
     let edit_log = mks(
         "EDIT",
@@ -1271,9 +1268,9 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
         0,
         30,
-        632,
+        630,
         960,
-        82,
+        84,
         ID_EDIT_LOG,
         font_mono,
     );
@@ -1631,9 +1628,12 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         font_badge,
         font_mono,
         font_sub,
+        header_brush,
+        canvas_brush,
         hwbar_brush,
         card_brush,
         dock_brush,
+        dock_hdr_brush,
         term_brush,
         disks: Vec::new(),
         ventoy_images: Vec::new(),
@@ -1652,6 +1652,8 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         busy: false,
         job_started_at: None,
         progress_visual: ProgressVisual::Idle,
+        status_text: t(lang, "Gotowy", "Ready").to_string(),
+        metrics_text: String::new(),
         anim_tick: 0,
         log_lines: Vec::new(),
         etcher_auth_visible: false,
@@ -1663,8 +1665,6 @@ fn build_controls(hwnd: HWND, is_admin: bool, lang: Lang, initial_tab: usize) {
         suppress_auto_open: false,
         combo_disk,
         chk_usb_hdd,
-        lbl_status,
-        lbl_metrics,
         edit_log,
     };
 
@@ -1705,9 +1705,10 @@ fn rebuild_language(hwnd: HWND) {
             let pv = st.progress_visual;
             let pst = if matches!(st.progress_visual, ProgressVisual::Idle) && !st.busy {
                 None
+            } else if st.status_text.is_empty() {
+                None
             } else {
-                let txt = get_text(st.lbl_status);
-                if txt.is_empty() { None } else { Some(txt) }
+                Some(st.status_text.clone())
             };
             let ps = st.smart_report.clone();
             let pm = st.mark_report.clone();
@@ -1723,10 +1724,9 @@ fn rebuild_language(hwnd: HWND) {
                 for f in [st.font_ui, st.font_bold, st.font_title, st.font_header, st.font_badge, st.font_mono, st.font_sub] {
                     if !f.is_null() { DeleteObject(f); }
                 }
-                if !st.hwbar_brush.is_null() { DeleteObject(st.hwbar_brush); }
-                if !st.card_brush.is_null() { DeleteObject(st.card_brush); }
-                if !st.dock_brush.is_null() { DeleteObject(st.dock_brush); }
-                if !st.term_brush.is_null() { DeleteObject(st.term_brush); }
+                for br in [st.header_brush, st.canvas_brush, st.hwbar_brush, st.card_brush, st.dock_brush, st.dock_hdr_brush, st.term_brush] {
+                    if !br.is_null() { DeleteObject(br); }
+                }
             }
             (nl, adm, tab, ds, logs, lu, lf, ls, ls1, av, pv, pst, ps, pm, ph, pstart)
         });
@@ -1745,7 +1745,7 @@ fn rebuild_language(hwnd: HWND) {
             }
             st.progress_visual = prev_pv;
             if let Some(ps) = prev_status {
-                set_text(st.lbl_status, &ps);
+                st.status_text = ps;
             }
             if !last_url.is_empty() {
                 set_text(dlg(hwnd, ID_DL_URL), &last_url);
@@ -1947,13 +1947,13 @@ fn handle_command(hwnd: HWND, id: isize, notif: u16) {
             ID_BTN_CANCEL => {
                 if state.busy {
                     state.cancel_flag.store(true, Ordering::Relaxed);
-                    set_text(state.lbl_status, t(state.lang, "Przerywanie bieżącej operacji…", "Stopping current operation…"));
-                    set_text(state.lbl_metrics, "");
+                    set_dock_status(state, t(state.lang, "Przerywanie bieżącej operacji…", "Stopping current operation…"));
+                    set_dock_metrics(state, "");
                     append_log(state, t(state.lang, "Przerywanie bieżącej operacji…", "Stopping current operation…"));
                 } else {
                     state.progress_visual = ProgressVisual::Idle;
-                    set_text(state.lbl_status, t(state.lang, "Gotowy", "Ready"));
-                    set_text(state.lbl_metrics, "");
+                    set_dock_status(state, t(state.lang, "Gotowy", "Ready"));
+                    set_dock_metrics(state, "");
                     invalidate_dock(state);
                 }
             }
@@ -2890,29 +2890,51 @@ fn paint_owner_button(dis: &DRAWITEMSTRUCT) {
             return;
         }
 
-        let (bg, brd, fg, btn_font) = match id {
-            ID_BTN_UAC => {
-                if st.is_admin {
-                    (CLR_SUCCESS, CLR_SUCCESS, CLR_WHITE, st.font_bold)
-                } else {
-                    (CLR_WARNING, CLR_WARNING, CLR_HEADER_BG, st.font_bold)
-                }
+        if id == ID_BTN_UAC {
+            let (fill, brd, fg, dot) = if st.is_admin {
+                (rgb(13, 47, 42), CLR_SUCCESS, rgb(110, 231, 183), Some(rgb(52, 211, 153)))
+            } else {
+                (rgb(54, 34, 14), CLR_WARNING, rgb(252, 211, 77), Some(CLR_WARNING))
+            };
+            draw_header_pill_button(dis.hDC, st.dpi, &dis.rcItem, &txt, st.font_bold, CLR_HEADER_BG, fill, brd, fg, dot, pressed);
+            return;
+        }
+
+        if id == ID_BTN_LANG {
+            draw_header_pill_button(
+                dis.hDC,
+                st.dpi,
+                &dis.rcItem,
+                &txt,
+                st.font_bold,
+                CLR_HEADER_BG,
+                CLR_DOCK_HDR,
+                rgb(56, 72, 99),
+                rgb(226, 232, 240),
+                None,
+                pressed,
+            );
+            return;
+        }
+
+        let (parent_bg, bg, brd, fg, btn_font) = match id {
+            ID_BTN_REFRESH | ID_BTN_EJECT => {
+                (CLR_CARD_BG, CLR_CARD_HDR, CLR_BORDER, CLR_TEXT, st.font_ui)
             }
-            ID_BTN_LANG => (rgb(30, 41, 59), rgb(71, 85, 105), CLR_WHITE, st.font_bold),
             ID_BTN_CANCEL => {
                 if st.busy {
-                    (CLR_ERROR, lighten(CLR_ERROR, 35), CLR_WHITE, st.font_bold)
+                    (CLR_DOCK_HDR, CLR_ERROR, lighten(CLR_ERROR, 35), CLR_WHITE, st.font_bold)
                 } else {
-                    (rgb(30, 41, 59), rgb(71, 85, 105), rgb(148, 163, 184), st.font_bold)
+                    (CLR_DOCK_HDR, rgb(34, 47, 72), rgb(64, 82, 112), rgb(148, 163, 184), st.font_bold)
                 }
             }
             ID_BTN_COPY_LOG | ID_BTN_CLEAR_LOG => {
-                (rgb(30, 41, 59), rgb(71, 85, 105), rgb(226, 232, 240), st.font_ui)
+                (CLR_DOCK_HDR, rgb(34, 47, 72), rgb(64, 82, 112), rgb(226, 232, 240), st.font_ui)
             }
-            ID_ETCHER_BTN_FLASH_URL => (CLR_CARD_BG, accent, accent, st.font_bold),
-            _ => (accent, accent, CLR_WHITE, st.font_bold),
+            ID_ETCHER_BTN_FLASH_URL => (CLR_CARD_BG, CLR_CARD_BG, accent, accent, st.font_bold),
+            _ => (CLR_CARD_BG, accent, accent, CLR_WHITE, st.font_bold),
         };
-        draw_owner_button(dis.hDC, st.dpi, &dis.rcItem, &txt, btn_font, bg, brd, fg, pressed, disabled);
+        draw_owner_button(dis.hDC, st.dpi, &dis.rcItem, &txt, btn_font, parent_bg, bg, brd, fg, pressed, disabled);
     });
 }
 
@@ -2942,27 +2964,11 @@ fn paint_window_double_buffered(hwnd: HWND) {
             // 1. Canvas background
             fill_rect_color(mem_dc, &rc, CLR_CANVAS);
 
-            // 2. Dark header bar
-            let hdr_rc = RECT { left: 0, top: 0, right: w, bottom: s(dpi, 50) };
-            fill_rect_color(mem_dc, &hdr_rc, CLR_HEADER_BG);
-            let title_rc = RECT { left: s(dpi, 18), top: s(dpi, 6), right: s(dpi, 780), bottom: s(dpi, 28) };
-            draw_text_in(mem_dc, &title_rc, &format!("OmniFlash {}", APP_VERSION), st.font_header, CLR_WHITE, DT_LEFT);
-            let sub_rc = RECT { left: s(dpi, 18), top: s(dpi, 28), right: s(dpi, 800), bottom: s(dpi, 46) };
-            draw_text_in(
-                mem_dc,
-                &sub_rc,
-                t(
-                    lang,
-                    "Zapis obrazów  ·  Multi-Boot Ventoy  ·  Instalatory Windows i Linux",
-                    "Image flashing  ·  Ventoy Multi-Boot  ·  Windows & Linux installers",
-                ),
-                st.font_sub,
-                CLR_HEADER_MUTED,
-                DT_LEFT,
-            );
+            // 2. Unified dark header bar with vector logo & version pill
+            draw_app_header(mem_dc, dpi, w, accent, APP_VERSION, lang.is_pl(), st.font_header, st.font_badge, st.font_sub);
 
-            // 3. Framed Target Drive box (explicitly labeled as operation destination)
-            draw_target_drive_frame(mem_dc, dpi, lang.is_pl(), st.font_badge, st.font_bold, st.font_sub);
+            // 3. Framed Target Drive card (white, crisp accent border, integrated header)
+            draw_target_drive_frame(mem_dc, dpi, accent, !st.disks.is_empty(), lang.is_pl(), st.font_badge, st.font_bold, st.font_sub);
 
             // 4. Active tab step cards (all shifted down by TOP_SHIFT)
             let ys = TOP_SHIFT;
@@ -3020,11 +3026,15 @@ fn paint_window_double_buffered(hwnd: HWND) {
                 accent,
                 st.busy,
                 pv,
+                &st.status_text,
+                &st.metrics_text,
                 st.anim_tick,
                 elapsed_s,
                 lang.is_pl(),
                 st.font_badge,
                 st.font_title,
+                st.font_bold,
+                st.font_mono,
             );
 
             let prog_rc = RECT {
@@ -3074,7 +3084,7 @@ fn poll_worker_messages() {
                         state.progress_visual = ProgressVisual::Indeterminate(state.anim_tick);
                     }
                     repaint_prog = true;
-                    set_text(state.lbl_status, &p.phase);
+                    set_dock_status(state, &p.phase);
                     let mut m = String::new();
                     if p.speed_mb_s > 0.05 {
                         m.push_str(&format!("{:.1} MB/s", p.speed_mb_s));
@@ -3083,7 +3093,7 @@ fn poll_worker_messages() {
                         if !m.is_empty() { m.push_str("  ·  "); }
                         m.push_str(&format!("ETA {}s", eta));
                     }
-                    set_text(state.lbl_metrics, &m);
+                    set_dock_metrics(state, &m);
                 }
                 WorkerMsg::HashResult(res) => {
                     state.last_hash = Some(res);
@@ -3097,7 +3107,7 @@ fn poll_worker_messages() {
                     set_text(dlg(state.hwnd, ID_MARK_EDIT_OUT), &rep.format_table_text(state.lang.is_pl()));
                     state.mark_report = Some(rep);
                     if state.active_tab == 5 && state.diag_subtab == 1 {
-                        let brc = RECT { left: s(state.dpi, 26), top: s(state.dpi, 298), right: s(state.dpi, 996), bottom: s(state.dpi, 470) };
+                        let brc = RECT { left: s(state.dpi, 26), top: s(state.dpi, 302), right: s(state.dpi, 996), bottom: s(state.dpi, 474) };
                         unsafe { InvalidateRect(state.hwnd, &brc, 0) };
                     }
                 }
@@ -3141,12 +3151,12 @@ fn poll_worker_messages() {
                     };
                     state.busy = false;
                     state.job_started_at = None;
-                    set_text(state.lbl_metrics, "");
+                    state.metrics_text.clear();
                     repaint_dock = true;
                     match outcome {
                         JobOutcome::Success(summary) => {
                             state.progress_visual = ProgressVisual::Success;
-                            set_text(state.lbl_status, &format!("✓ {}", summary));
+                            state.status_text = format!("✓ {}", summary);
                             if state.active_tab == 4 {
                                 set_text(dlg(state.hwnd, ID_DL_STATUS), &summary);
                             }
@@ -3158,7 +3168,7 @@ fn poll_worker_messages() {
                         JobOutcome::Cancelled(summary) => {
                             state.pending_url_flash = None;
                             state.progress_visual = ProgressVisual::Cancelled(last_pct);
-                            set_text(state.lbl_status, &format!("■ {}", summary));
+                            state.status_text = format!("■ {}", summary);
                             if state.active_tab == 4 {
                                 set_text(dlg(state.hwnd, ID_DL_STATUS), &summary);
                             }
@@ -3182,7 +3192,7 @@ fn poll_worker_messages() {
                         }
                         JobOutcome::Warning(summary) => {
                             state.progress_visual = ProgressVisual::Warning;
-                            set_text(state.lbl_status, &format!("⚠ {}", summary));
+                            state.status_text = format!("⚠ {}", summary);
                             if state.active_tab == 4 {
                                 set_text(dlg(state.hwnd, ID_DL_STATUS), &summary);
                             }
@@ -3194,7 +3204,7 @@ fn poll_worker_messages() {
                         JobOutcome::Error(e) => {
                             state.progress_visual = ProgressVisual::Error;
                             let first = e.lines().next().unwrap_or(t(state.lang, "Błąd", "Error"));
-                            set_text(state.lbl_status, &format!("✗ {}", first));
+                            state.status_text = format!("✗ {}", first);
                             if state.active_tab == 4 {
                                 set_text(dlg(state.hwnd, ID_DL_STATUS), first);
                             }
@@ -3295,20 +3305,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             br = st.term_brush;
                             txt_clr = CLR_TERM_TEXT;
                             opaque_bg = Some(CLR_TERM_BG);
-                        } else if ctrl_id == ID_LBL_STATUS as i32 {
-                            br = st.dock_brush;
-                            txt_clr = match st.progress_visual {
-                                ProgressVisual::Success => rgb(52, 211, 153),
-                                ProgressVisual::Warning => rgb(252, 211, 77),
-                                ProgressVisual::Cancelled(_) => rgb(203, 213, 225),
-                                ProgressVisual::Error => rgb(252, 165, 165),
-                                _ => CLR_WHITE,
-                            };
-                            opaque_bg = Some(CLR_DOCK_BG);
-                        } else if ctrl_id == ID_LBL_METRICS as i32 {
-                            br = st.dock_brush;
-                            txt_clr = CLR_DOCK_METRICS;
-                            opaque_bg = Some(CLR_DOCK_BG);
+                        } else if matches!(ctrl_id as isize, ID_BTN_UAC | ID_BTN_LANG) {
+                            br = st.header_brush;
+                            opaque_bg = Some(CLR_HEADER_BG);
+                        } else if matches!(ctrl_id as isize, ID_BTN_CANCEL | ID_BTN_COPY_LOG | ID_BTN_CLEAR_LOG) {
+                            br = st.dock_hdr_brush;
+                            opaque_bg = Some(CLR_DOCK_HDR);
+                        } else if (ID_NAV_TAB_0..=ID_NAV_TAB_5).contains(&(ctrl_id as isize))
+                            || (ID_DIAG_SUB_SMART..=ID_DIAG_SUB_TOOLS).contains(&(ctrl_id as isize))
+                        {
+                            br = st.canvas_brush;
+                            opaque_bg = Some(CLR_CANVAS);
                         } else {
                             br = if ctrl_id == ID_CHK_USB_HDD as i32 {
                                 st.hwbar_brush
@@ -3377,7 +3384,7 @@ fn create_main_window(is_admin: bool, lang: Lang, initial_tab: usize) -> Result<
         RegisterClassExW(&wc);
 
         let title = to_wide(&format!("OmniFlash {}", APP_VERSION));
-        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN;
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
@@ -3712,7 +3719,7 @@ pub fn run_automated_ui_tests(is_admin: bool) -> Result<(), String> {
     let (pv_after, st_txt) = APP.with(|cell| {
         let g = cell.borrow();
         let st = g.as_ref().unwrap();
-        (st.progress_visual, get_text(st.lbl_status))
+        (st.progress_visual, st.status_text.clone())
     });
     if !matches!(pv_after, ProgressVisual::Cancelled(_)) {
         return Err("TEST 10A FAILED: User cancellation did not produce ProgressVisual::Cancelled".to_string());
@@ -3836,7 +3843,7 @@ pub fn run_screenshot_active(is_admin: bool, out_file: &Path) -> Result<(), Stri
                 .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
         }
     }
-    let hwnd = create_main_window(is_admin, Lang::Pl, 0)?;
+    let hwnd = create_main_window(true, Lang::Pl, 0)?;
     pump_messages(20);
     APP.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
@@ -3844,17 +3851,15 @@ pub fn run_screenshot_active(is_admin: bool, out_file: &Path) -> Result<(), Stri
             st.anim_tick = 18;
             st.job_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(14));
             st.progress_visual = ProgressVisual::Determinate(64);
-            set_text(
-                st.lbl_status,
-                "Zapisywanie obrazu na PhysicalDrive2 (2.8 / 4.4 GiB)…",
-            );
-            set_text(st.lbl_metrics, "148.6 MB/s  ·  ETA 15s");
+            st.status_text = "Zapisywanie obrazu na PhysicalDrive2 (2.8 / 4.4 GiB)…".to_string();
+            st.metrics_text = "148.6 MB/s  ·  ETA 15s".to_string();
             append_log(st, "Wybrano źródło: ubuntu-24.04.2-desktop-amd64.iso (4.4 GiB)");
             append_log(st, "Zablokowano woluminy docelowe i wyczyszczono bufor zapisu");
             append_log(st, "Zapisywanie sektor po sektorze: 64% (148.6 MB/s)");
             invalidate_dock(st);
         }
     });
+    let _ = is_admin;
     unsafe {
         InvalidateRect(hwnd, null(), 0);
         UpdateWindow(hwnd);
